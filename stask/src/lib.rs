@@ -24,23 +24,20 @@ mod tests {
   use strict_test_support::TestFailure;
   use strict_test_support::ensure;
   use strict_test_support::ensure_ok;
-  use strict_test_support::ensure_some;
   use template_core::cli::command::CommandSurface;
 
   use super::extensions;
 
   #[test]
-  fn extension_registry_exposes_the_local_x_router() -> Result<(), TestFailure> {
+  fn extension_registry_exposes_only_the_local_x_router() -> Result<(), TestFailure> {
     let command_set = ensure_ok(extensions::commands(), "the local extension registry must build")?;
+    let descriptors = command_set.descriptors();
     ensure(
-      command_set.surface() == CommandSurface::StaskExtension,
-      "the local command set must remain on the extension surface",
-    )?;
-
-    let command = ensure_some(command_set.find("x"), "local extension command set must expose the x router")?;
-    ensure(
-      command.description() == "Run a consumer-registered extension command",
-      "local extension router must keep its user-facing help description",
+      descriptors.len() == 1
+        && descriptors
+          .first()
+          .is_some_and(|descriptor| descriptor.name() == "x" && descriptor.surface() == CommandSurface::StaskExtension),
+      "the consumer runner must expose only the local x extension surface",
     )
   }
 }

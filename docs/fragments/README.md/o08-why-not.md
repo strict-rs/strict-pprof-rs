@@ -1,0 +1,3 @@
+## Why not ...
+
+There have been tons of profilers, why we create a new one? Here we make a comparison between `pprof-rs` and other popular profilers to help you choose the best fit one.

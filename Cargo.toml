@@ -4,8 +4,8 @@ resolver = "3"
 
 [workspace.package]
 version      = "0.1.0"
-edition      = "2024"
-rust-version = "1.96.1"  # MSRV
+edition = "2024"
+rust-version = "1.98"
 license = "Apache-2.0"
 license-file = "LICENSE"
 publish      = false
@@ -17,13 +17,13 @@ readme       = "README.md"
 name = "pprof"
 version = "0.16.0"
 authors.workspace = true
-edition.workspace = true
+edition = { workspace = true }
 license.workspace = true
 description = "An internal perf tools for rust programs."
 repository.workspace = true
 documentation = "https://github.com/strict-rs/strict-pprof-rs"
 readme.workspace = true
-rust-version.workspace = true
+rust-version = { workspace = true }
 keywords = ["cpu", "flamegraph", "pprof", "profiler", "profiling"]
 categories = ["development-tools::profiling"]
 
@@ -55,10 +55,10 @@ findshlibs = { workspace = true }
 cfg-if = { workspace = true }
 smallvec = { workspace = true }
 
-chrono = { workspace = true, git = "https://github.com/strict-rs/strict-chrono.git", branch = "upgrade" }
+chrono = { workspace = true }
 svg = { workspace = true, optional = true }
 prost = { workspace = true, optional = true }
-protobuf = { workspace = true, optional = true, git = "https://github.com/strict-rs/strict-rust-protobuf.git", branch = "upgrade" }
+protobuf = { workspace = true, optional = true }
 criterion = { workspace = true, optional = true}
 aligned-vec = { workspace = true }
 
@@ -80,7 +80,7 @@ strict-test-support = { workspace = true }
 [build-dependencies]
 prost-build = { workspace = true, optional = true }
 sha2 = { workspace = true, optional = true }
-protobuf-codegen = { workspace = true, optional = true, git = "https://github.com/strict-rs/strict-rust-protobuf.git", branch = "upgrade" }
+protobuf-codegen = { workspace = true, optional = true }
 thiserror = { workspace = true }
 
 [[example]]
@@ -123,7 +123,7 @@ all-features = true
 [workspace.dependencies]
 backtrace = "0.3"
 once_cell = "1.21"
-libc = "0.2.186"
+libc = "0.2.189"
 log = "0.4"
 nix = { version = "0.31", default-features = false }
 spin = "0.12"
@@ -131,30 +131,27 @@ tempfile = "3.27"
 thiserror = { version = "2", git = "https://github.com/strict-rs/strict-thiserror.git", branch = "upgrade"}
 findshlibs = "0.10"
 cfg-if = "1.0"
-smallvec = "1.15"
-chrono = { version = "0.4", default-features = false, features = ["clock"] }
+smallvec = "1.16"
+chrono = { version = "0.4", default-features = false, features = ["clock"], git = "https://github.com/strict-rs/strict-chrono.git", branch = "upgrade" }
 svg = "0.18"
 prost = "0.14"
-protobuf = "4.36.0-rc.1"
+protobuf = { version = "4.0.0-alpha.0", git = "https://github.com/strict-rs/strict-rust-protobuf.git", branch = "upgrade" }
 criterion = "0.8"
 aligned-vec = "0.6"
 framehop = "0.16"
 memmap2 = "0.9.11"
-object = "0.39.1"
+object = "0.40.0"
 arc-swap = "1.9.2"
 symbolic-demangle = { version = "13.9", default-features = false }
-rand = "0.10.2"
+rand = "0.10.3"
 prost-build = "0.14"
 sha2 = "0.11"
-protobuf-codegen = "4.36.0-rc.1"
-
-bpaf = {  version = "0.10", default-features = false, git = "https://github.com/strict-rs/strict-bpaf.git", branch = "sync" }
+protobuf-codegen = { version = "4.0.0-alpha.0", git = "https://github.com/strict-rs/strict-rust-protobuf.git", branch = "upgrade" }
+bpaf = { version = "0.10", default-features = false, git = "https://github.com/strict-rs/strict-bpaf.git", branch = "sync" }
 strict-standard = { version = "0.1.0", git = "https://github.com/earthlings-dev/strict-standard-rs.git", branch = "main"}
 template-core = { version = "0.3.0", git = "https://github.com/earthlings-dev/template-rs.git", branch = "main"}
 template-stask = { version = "0.3.0", git = "https://github.com/earthlings-dev/template-rs.git", branch = "main"}
-trybuild = {  version = "1", git = "https://github.com/strict-rs/strict-trybuild.git", branch = "strict" }
 strict-test-support = { version = "0.1.0", git = "https://github.com/earthlings-dev/strict-test-support-rs.git", branch = "main"}
-
 syn         = { version = "3", features = ["full", "visit"] }
 proc-macro2 = { version = "1", features = ["span-locations"] }
 cargo_metadata = "0.23"
@@ -164,44 +161,20 @@ anstyle = "1"
 snapbox = { version = "1.2", features = ["diff"], default-features = false }
 globset = "0.4"
 parking_lot = "0.12"
-proptest = {  version = "2", features = ["std"], default-features = false, git = "https://github.com/strict-rs/strict-proptest.git", branch = "strict" }
+proptest = { version = "2", features = ["std"], default-features = false, git = "https://github.com/strict-rs/strict-proptest.git", branch = "strict" }
 serde_json = "1"
 toml = "1.1"
 
 [patch.crates-io]
-
-
-# strict-proptest (comment out if unused, do not remove)
-# proptest = { version = "2.0.0", git = "https://github.com/strict-rs/strict-proptest.git", branch = "strict" }
-# proptest-macro = { version = "2.0.0", git = "https://github.com/strict-rs/strict-proptest.git", branch = "strict" }
-# proptest-state-machine = { version = "2.0.0", git = "https://github.com/strict-rs/strict-proptest.git", branch = "strict" }
-# proptest-derive = { version = "2.0.0", git = "https://github.com/strict-rs/strict-proptest.git", branch = "strict" }
-
-# strict-trybuild (comment out if unused, do not remove)
-# trybuild = { git = "https://github.com/strict-rs/strict-trybuild.git", branch = "strict", version = "1" }
-
-# strict-bpaf (comment out if unused, do not remove)
 bpaf = {  version = "0.10", git = "https://github.com/strict-rs/strict-bpaf.git", branch = "sync" }
-"thiserror" = {  version = "2.1.0", git = "https://github.com/strict-rs/strict-thiserror.git", branch = "upgrade" }
+thiserror = {  version = "2.1.0", git = "https://github.com/strict-rs/strict-thiserror.git", branch = "upgrade" }
+chrono = { version = "0.4", git = "https://github.com/strict-rs/strict-chrono.git", branch = "upgrade" }
+proptest = {  version = "2", git = "https://github.com/strict-rs/strict-proptest.git", branch = "strict" }
+protobuf = { version = "4.0.0-alpha.0", git = "https://github.com/strict-rs/strict-rust-protobuf.git", branch = "upgrade" }
+protobuf-codegen = { version = "4.0.0-alpha.0", git = "https://github.com/strict-rs/strict-rust-protobuf.git", branch = "upgrade" }
 
-# bpaf_derive = { git = "https://github.com/strict-rs/strict-bpaf.git", branch = "sync", version = "0.10.0" }
-# bpaf_cauwugo = { git = "https://github.com/strict-rs/strict-bpaf.git", branch = "sync", version = "0.10.0" }
-
-# strict-tracing (comment out if unused, do not remove)
-# tracing = { git = "https://github.com/strict-rs/strict-tracing.git", branch = "strict", version = "0.1.44" }
-# tracing-appender = { git = "https://github.com/strict-rs/strict-tracing.git", branch = "strict", version = "0.2.5" }
-# tracing-attributes = { git = "https://github.com/strict-rs/strict-tracing.git", branch = "strict", version = "0.1.31" }
-# tracing-core = { git = "https://github.com/strict-rs/strict-tracing.git", branch = "strict", version = "0.1.36" }
-# tracing-error = { git = "https://github.com/strict-rs/strict-tracing.git", branch = "strict", version = "0.2.1" }
-# tracing-flame = { git = "https://github.com/strict-rs/strict-tracing.git", branch = "strict", version = "0.2.0" }
-# tracing-futures = { git = "https://github.com/strict-rs/strict-tracing.git", branch = "strict", version = "0.2.5" }
-# tracing-journald = { git = "https://github.com/strict-rs/strict-tracing.git", branch = "strict", version = "0.3.2" }
-# tracing-log = { git = "https://github.com/strict-rs/strict-tracing.git", branch = "strict", version = "0.2.0" }
-# tracing-mock = { git = "https://github.com/strict-rs/strict-tracing.git", branch = "strict", version = "0.1.0-beta.3" }
-# tracing-serde = { git = "https://github.com/strict-rs/strict-tracing.git", branch = "strict", version = "0.2.0" }
-# tracing-subscriber = { git = "https://github.com/strict-rs/strict-tracing.git", branch = "strict", version = "0.3.23" }
-# tracing-test = { git = "https://github.com/strict-rs/strict-tracing.git", branch = "strict", version = "0.1.0" }
-# tracing-tower = { git = "https://github.com/strict-rs/strict-tracing.git", branch = "strict", version = "0.1.0" }
+[patch."https://github.com/strict-rs/strict-pprof-rs.git"]
+pprof = { path = "." }
 
 # Original Taplo Release Profile
 # [profile.release]

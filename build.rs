@@ -10,7 +10,7 @@ use build_support::selected_backend_cfg;
 enum BuildError {
   #[error("environment variable {name} is unavailable: {source}")]
   Env {
-    name:   &'static str,
+    name: &'static str,
     source: std::env::VarError,
   },
   #[error("{0}")]
@@ -23,10 +23,7 @@ enum BuildError {
 }
 
 fn env_var(name: &'static str) -> Result<String, BuildError> {
-  std::env::var(name).map_err(|source| BuildError::Env {
-    name,
-    source,
-  })
+  std::env::var(name).map_err(|source| BuildError::Env { name, source })
 }
 
 fn emit_cargo_directive(directive: &str) -> Result<(), BuildError> {
@@ -41,10 +38,10 @@ fn generate_protobuf() -> Result<(), BuildError> {
   use std::path::PathBuf;
 
   let generated_dir = PathBuf::from(env_var("OUT_DIR")?).join("protobuf_generated");
-  let mut codegen = protobuf_codegen::CodeGen::new();
+  let mut codegen = protobuf_codegen::Codegen::new();
   codegen.input("proto/profile.proto");
   codegen.include(".");
-  codegen.output_dir(generated_dir);
+  codegen.out_dir(generated_dir);
   codegen.generate_and_compile().map_err(BuildError::Protobuf)?;
   Ok(())
 }

@@ -22,10 +22,10 @@ path = "src/main.rs"
 workspace = true
 
 [dependencies]
-bpaf.workspace = true
-strict-standard.workspace = true
 template-core.workspace  = true
 template-stask.workspace = true
+bpaf.workspace = true
+strict-standard.workspace = true
 thiserror.workspace       = true
 
 [dev-dependencies]
