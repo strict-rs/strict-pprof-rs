@@ -38,8 +38,8 @@ use crate::collector::Collector;
 use crate::error::Error;
 use crate::error::Result;
 use crate::frames::UnresolvedFrames;
-use crate::frames::current_system_time;
 use crate::report::ReportBuilder;
+use crate::timer::SamplingStart;
 use crate::timer::Timer;
 
 pub(crate) static PROFILER: Lazy<RwLock<Result<Profiler>>> = Lazy::new(|| RwLock::new(Profiler::new()));
@@ -51,8 +51,11 @@ pub struct Profiler {
   pub(crate) data: Collector<UnresolvedFrames>,
   sample_counter:  i32,
 
-  old_sigaction: Option<signal::SigAction>,
-  running:       bool,
+  old_sigaction:  Option<signal::SigAction>,
+  running:        bool,
+  /// Clock readings taken when sampling started, read by the signal handler to derive each
+  /// sample's wall-clock time. Absent while the profiler is not running.
+  sampling_start: Option<SamplingStart>,
 
   #[cfg(pprof_frame_pointer_backend)]
   on_stack: bool,
@@ -179,9 +182,9 @@ impl ProfilerGuardBuilder {
         profiler.blocklist_segments = self.blocklist_segments;
 
         match profiler.start() {
-          Ok(()) => Ok(ProfilerGuard::<'static> {
+          Ok(sampling_start) => Ok(ProfilerGuard::<'static> {
             profiler: &PROFILER,
-            timer:    Some(Timer::new(self.frequency)),
+            timer:    Some(Timer::new(self.frequency, sampling_start)),
           }),
           Err(err) => Err(err),
         }
@@ -502,7 +505,9 @@ extern "C" fn perf_signal_handler(_signal: c_int, _siginfo: *mut libc::siginfo_t
   }
 
   let mut bt: SmallVec<[<TraceImpl as Trace>::Frame; MAX_DEPTH]> = SmallVec::with_capacity(MAX_DEPTH);
-  let sample_timestamp = current_system_time();
+  let sample_timestamp = profiler
+    .sampling_start
+    .and_then(|sampling_start| sampling_start.sample_timestamp());
   TraceImpl::trace(ucontext, |frame| {
     #[cfg(pprof_frame_pointer_backend)]
     {
@@ -544,6 +549,7 @@ impl Profiler {
       sample_counter: 0,
       old_sigaction:  None,
       running:        false,
+      sampling_start: None,
 
       #[cfg(pprof_frame_pointer_backend)]
       on_stack:                                     false,
@@ -564,15 +570,24 @@ impl Profiler {
 }
 
 impl Profiler {
-  pub fn start(&mut self) -> Result<()> {
+  /// Start sampling and return the clock readings taken at the start.
+  ///
+  /// The wall clock is read before the signal handler is installed, so a clock failure leaves
+  /// no handler registered.
+  pub fn start(&mut self) -> Result<SamplingStart> {
     log::info!("starting cpu profiler");
     if self.running {
       Err(Error::AlreadyRunning)
     } else {
-      self.register_signal_handler()?;
+      let sampling_start = SamplingStart::now()?;
+      self.sampling_start = Some(sampling_start);
+      if let Err(error) = self.register_signal_handler() {
+        self.sampling_start = None;
+        return Err(error);
+      }
       self.running = true;
 
-      Ok(())
+      Ok(sampling_start)
     }
   }
 
@@ -580,6 +595,7 @@ impl Profiler {
     self.sample_counter = 0;
     self.data = Collector::new()?;
     self.running = false;
+    self.sampling_start = None;
 
     Ok(())
   }
@@ -629,7 +645,7 @@ impl Profiler {
     backtrace: SmallVec<[<TraceImpl as Trace>::Frame; MAX_DEPTH]>,
     thread_name: &[u8],
     thread_id: u64,
-    sample_timestamp: SystemTime,
+    sample_timestamp: Option<SystemTime>,
   ) {
     let frames = UnresolvedFrames::new(backtrace, thread_name, thread_id, sample_timestamp);
     self.sample_counter += 1;
@@ -648,12 +664,123 @@ pub mod tests {
   ))]
   use std::ffi::OsStr;
 
-  use strict_test_support::TestFailure;
+  use strict_test_support::ComparisonFailure;
+  use strict_test_support::ConditionFailure;
+  use strict_test_support::PredicateFailure;
+  use strict_test_support::ResultFailure;
   use strict_test_support::ensure;
   use strict_test_support::ensure_eq;
   use strict_test_support::ensure_ok;
+  use strict_test_support::ensure_that;
 
   use super::*;
+
+  /// Native fixture and assertion failures of tests that check more than one kind of subject.
+  #[derive(Debug, thiserror::Error)]
+  enum TestError {
+    /// A profiler operation failed.
+    #[error(transparent)]
+    Profiler(#[from] ResultFailure<Error>),
+    /// A process, thread or collector I/O operation failed.
+    #[error(transparent)]
+    Io(#[from] ResultFailure<std::io::Error>),
+    /// A fixture integer did not fit its native type.
+    #[error(transparent)]
+    Conversion(#[from] ResultFailure<std::num::TryFromIntError>),
+    /// A boolean profiler fact did not hold.
+    #[error(transparent)]
+    Condition(#[from] ConditionFailure),
+    /// The allocation probe child exited unsuccessfully.
+    #[error(transparent)]
+    Child(#[from] PredicateFailure<std::process::ExitStatus>),
+    /// A report used a different sampling frequency.
+    #[error(transparent)]
+    Signed(#[from] SignedMismatch),
+    /// A new profiler held a sample count, ran, or held clock or signal state.
+    #[error(transparent)]
+    NewState(#[from] ComparisonFailure<NewProfilerState, NewProfilerState>),
+    /// Addresses were blocklisted differently.
+    #[error(transparent)]
+    Membership(#[from] ComparisonFailure<[bool; 3], [bool; 3]>),
+    /// Sampling or reinitialization left a different counter, run state or entry count.
+    #[error(transparent)]
+    Sampled(#[from] ComparisonFailure<SampledThenReset, SampledThenReset>),
+    /// A start or stop transition left different state or reported a different failure.
+    #[error(transparent)]
+    Lifecycle(#[from] ComparisonFailure<Lifecycle, Lifecycle>),
+    /// A concurrent guard was accepted or a later guard could not start.
+    #[error(transparent)]
+    Restart(#[from] ComparisonFailure<GuardContention, GuardContention>),
+    /// The allocation counter or the unwinder allocated differently.
+    #[error(transparent)]
+    Allocations(#[from] ComparisonFailure<[usize; 3], [usize; 3]>),
+    /// Report timing differed from the expected fields.
+    #[error(transparent)]
+    Timing(#[from] ComparisonFailure<TimingFields, TimingFields>),
+    /// A signal context exposed a different instruction pointer.
+    #[error(transparent)]
+    InstructionPointer(#[from] InstructionPointerMismatch),
+    /// The global profiler reported a different sample counter or state.
+    #[error(transparent)]
+    Counter(#[from] ComparisonFailure<std::result::Result<i32, String>, std::result::Result<i32, String>>),
+    /// A written thread name differed from the expected bytes.
+    #[error(transparent)]
+    Bytes(#[from] BytesMismatch),
+    /// A named thread did not join with the expected native name.
+    #[error(transparent)]
+    Joined(#[from] PredicateFailure<std::thread::Result<Vec<u8>>>),
+  }
+
+  /// Two rendered failure messages, absent when the operation succeeded.
+  type MessageMismatch = ComparisonFailure<Option<String>, Option<String>>;
+  /// Two errno values or frequencies that differed.
+  type SignedMismatch = ComparisonFailure<i32, i32>;
+  /// Two blocklist segment lists that differed.
+  #[cfg(any(
+    target_arch = "x86_64",
+    target_arch = "aarch64",
+    target_arch = "riscv64",
+    target_arch = "loongarch64"
+  ))]
+  type SegmentMismatch = ComparisonFailure<Vec<(usize, usize)>, Vec<(usize, usize)>>;
+  /// Sampling frequency, blocked segment ranges where the target collects them, and the alternate
+  /// signal stack setting where the backend has one.
+  type DefaultBuilder = (i32, Option<Vec<(usize, usize)>>, Option<bool>);
+  /// Sampling frequency and blocked segment ranges of a configured builder.
+  #[cfg(any(
+    target_arch = "x86_64",
+    target_arch = "aarch64",
+    target_arch = "riscv64",
+    target_arch = "loongarch64"
+  ))]
+  type ConfiguredBuilder = (i32, Vec<(usize, usize)>);
+  /// Sample counter, whether the profiler runs, whether it holds clock readings, and whether it
+  /// holds a saved signal action.
+  type NewProfilerState = (i32, bool, bool, bool);
+  /// Sample counter and entry count after one sample, then the sample counter, run state and entry
+  /// count after reinitialization.
+  type SampledThenReset = (i32, usize, i32, bool, usize);
+  /// Whether the profiler runs, holds the expected clock readings, and holds a saved signal action.
+  type RunState = (bool, bool, bool);
+  /// State after start, the failure of a second start, state after stop, and the failure of a
+  /// second stop.
+  type Lifecycle = (RunState, Option<String>, RunState, Option<String>);
+  /// The failure of a guard built while another runs, and the outcome of building one afterwards.
+  type GuardContention = (Option<String>, std::result::Result<(), String>);
+  /// Frames accepted up to the limit, the collected length at the limit, whether one more frame was
+  /// accepted, and the collected length afterwards.
+  type DepthLimit = (usize, usize, bool, usize);
+  /// Two instruction pointers that differed, absent when the context exposed none.
+  type InstructionPointerMismatch = ComparisonFailure<Option<usize>, Option<usize>>;
+  /// Two byte strings that differed.
+  type BytesMismatch = ComparisonFailure<Vec<u8>, Vec<u8>>;
+  /// Frequency, start time and duration of one report timing.
+  type TimingFields = (i32, SystemTime, std::time::Duration);
+  /// Whether a profiler is running, or its rendered initialization failure.
+  type RunningState = std::result::Result<bool, String>;
+  /// First digit of a single-digit id, both digits of a two-digit id, and the first byte for id
+  /// zero.
+  type FallbackDigits = (Option<u8>, Option<Vec<u8>>, Option<u8>);
 
   const NO_ALLOC_PROBE_CHILD_ENV: &str = "PPROF_NO_ALLOC_PROBE_CHILD";
   struct AllocDetector {
@@ -823,8 +950,19 @@ pub mod tests {
     unsafe { std::ffi::CStr::from_ptr(name.as_ptr()).to_bytes() }
   }
 
+  /// One thread-name unit as its byte, whichever signedness `c_char` has on the target.
+  fn thread_name_byte(unit: libc::c_char) -> u8 {
+    let [byte] = unit.to_ne_bytes();
+    byte
+  }
+
+  /// Thread-name units as bytes, including any that follow a terminator.
+  fn thread_name_bytes(name: &[libc::c_char]) -> Vec<u8> {
+    name.iter().copied().map(thread_name_byte).collect()
+  }
+
   #[test]
-  fn test_no_alloc_during_unwind() -> std::result::Result<(), TestFailure> {
+  fn test_no_alloc_during_unwind() -> std::result::Result<(), TestError> {
     if std::env::var_os(NO_ALLOC_PROBE_CHILD_ENV).is_some() {
       return run_no_alloc_during_unwind_probe();
     }
@@ -840,7 +978,9 @@ pub mod tests {
       "allocation probe child should run",
     )?;
 
-    ensure(status.success(), "allocation probe child should pass")
+    ensure_that(status, "allocation probe child should pass", std::process::ExitStatus::success)
+      .map(drop)
+      .map_err(TestError::from)
   }
 
   #[cfg(any(
@@ -850,11 +990,12 @@ pub mod tests {
     target_arch = "loongarch64"
   ))]
   #[test]
-  fn address_strictly_inside_segment_is_blocklisted() -> std::result::Result<(), TestFailure> {
+  fn address_strictly_inside_segment_is_blocklisted() -> std::result::Result<(), ConditionFailure> {
     ensure(
       address_in_segments(15, &[(10, 20)]),
       "address inside open interval should be blocked",
     )
+    .map(drop)
   }
 
   #[cfg(any(
@@ -864,34 +1005,13 @@ pub mod tests {
     target_arch = "loongarch64"
   ))]
   #[test]
-  fn address_on_segment_boundary_is_not_blocklisted() -> std::result::Result<(), TestFailure> {
-    ensure(
-      !address_in_segments(10, &[(10, 20)]),
-      "segment start boundary should not be blocked",
-    )?;
-    ensure(!address_in_segments(20, &[(10, 20)]), "segment end boundary should not be blocked")
-  }
-
-  #[cfg(any(
-    target_arch = "x86_64",
-    target_arch = "aarch64",
-    target_arch = "riscv64",
-    target_arch = "loongarch64"
-  ))]
-  #[test]
-  fn address_outside_or_without_segments_is_not_blocklisted() -> std::result::Result<(), TestFailure> {
-    ensure(
-      !address_in_segments(5, &[(10, 20)]),
-      "address before a segment should not be blocked",
-    )?;
-    ensure(
-      !address_in_segments(25, &[(10, 20)]),
-      "address after a segment should not be blocked",
-    )?;
-    ensure(
-      !address_in_segments(15, &[]),
-      "address without configured segments should not be blocked",
+  fn address_on_segment_boundary_is_not_blocklisted() -> std::result::Result<(), ComparisonFailure<[bool; 2], [bool; 2]>> {
+    ensure_eq(
+      [10, 20].map(|address| address_in_segments(address, &[(10, 20)])),
+      [false, false],
+      "segment start and end boundaries should not be blocked",
     )
+    .map(drop)
   }
 
   #[cfg(any(
@@ -901,21 +1021,35 @@ pub mod tests {
     target_arch = "loongarch64"
   ))]
   #[test]
-  fn library_name_matching_respects_blocklist_and_missing_names() -> std::result::Result<(), TestFailure> {
+  fn address_outside_or_without_segments_is_not_blocklisted() -> std::result::Result<(), ComparisonFailure<[bool; 3], [bool; 3]>> {
+    ensure_eq(
+      [
+        address_in_segments(5, &[(10, 20)]),
+        address_in_segments(25, &[(10, 20)]),
+        address_in_segments(15, &[]),
+      ],
+      [false, false, false],
+      "an address before a segment, after a segment, or without any configured segment should not be blocked",
+    )
+    .map(drop)
+  }
+
+  #[cfg(any(
+    target_arch = "x86_64",
+    target_arch = "aarch64",
+    target_arch = "riscv64",
+    target_arch = "loongarch64"
+  ))]
+  #[test]
+  fn library_name_matching_respects_blocklist_and_missing_names() -> std::result::Result<(), ComparisonFailure<[bool; 3], [bool; 3]>> {
     let blocklist = ["pthread", "vdso"];
 
-    ensure(
-      library_name_matches_blocklist(Some("libpthread.so"), &blocklist),
-      "matching library name should be blocklisted",
-    )?;
-    ensure(
-      !library_name_matches_blocklist(Some("libm.so"), &blocklist),
-      "non-matching library name should not be blocklisted",
-    )?;
-    ensure(
-      !library_name_matches_blocklist(None, &blocklist),
-      "non-utf8 or missing library name should be ignored",
+    ensure_eq(
+      [Some("libpthread.so"), Some("libm.so"), None].map(|name| library_name_matches_blocklist(name, &blocklist)),
+      [true, false, false],
+      "a matching library name should be blocklisted, while a non-matching name and a non-utf8 or missing name should not be",
     )
+    .map(drop)
   }
 
   #[cfg(any(
@@ -925,10 +1059,10 @@ pub mod tests {
     target_arch = "loongarch64"
   ))]
   #[test]
-  fn blocklist_segments_default_is_empty() -> std::result::Result<(), TestFailure> {
+  fn blocklist_segments_default_is_empty() -> std::result::Result<(), ConditionFailure> {
     let segments = BlocklistSegments::default();
 
-    ensure(!segments.contains(15), "default blocklist segments should not block addresses")
+    ensure(!segments.contains(15), "default blocklist segments should not block addresses").map(drop)
   }
 
   #[cfg(any(
@@ -938,7 +1072,8 @@ pub mod tests {
     target_arch = "loongarch64"
   ))]
   #[test]
-  fn blocklisted_library_segments_are_appended_only_for_matching_libraries() -> std::result::Result<(), TestFailure> {
+  fn blocklisted_library_segments_are_appended_only_for_matching_libraries()
+  -> std::result::Result<(), ComparisonFailure<[Vec<(usize, usize)>; 2], [Vec<(usize, usize)>; 2]>> {
     let blocklist = ["blocked"];
     let mut blocklist_segments = Vec::new();
     let unmatched_library = TestSharedLibrary {
@@ -968,16 +1103,15 @@ pub mod tests {
     };
 
     append_blocklisted_library_segments(&unmatched_library, &blocklist, &mut blocklist_segments);
-    ensure(
-      blocklist_segments.is_empty(),
-      "non-matching shared libraries should not append blocked segments",
-    )?;
-
+    let after_unmatched = blocklist_segments.clone();
     append_blocklisted_library_segments(&matched_library, &blocklist, &mut blocklist_segments);
-    ensure(
-      blocklist_segments == vec![(0x1100, 0x1120), (0x1300, 0x1340)],
-      "matching shared libraries should append biased segment ranges",
+
+    ensure_eq(
+      [after_unmatched, blocklist_segments],
+      [Vec::new(), vec![(0x1100, 0x1120), (0x1300, 0x1340)]],
+      "a non-matching shared library should append no blocked segment, and a matching one should append its biased segment ranges",
     )
+    .map(drop)
   }
 
   #[cfg(any(
@@ -987,40 +1121,47 @@ pub mod tests {
     target_arch = "loongarch64"
   ))]
   #[test]
-  fn profiler_builder_ignores_unmatched_blocklist_entries() -> std::result::Result<(), TestFailure> {
+  fn profiler_builder_ignores_unmatched_blocklist_entries() -> std::result::Result<(), SegmentMismatch> {
     let builder = ProfilerGuardBuilder::default().blocklist(&["definitely-not-a-loaded-library"]);
 
-    ensure(
-      builder.blocklist_segments.ranges.is_empty(),
+    ensure_eq(
+      builder.blocklist_segments.ranges,
+      Vec::new(),
       "unmatched blocklist entries should not collect blocked segments",
     )
+    .map(drop)
   }
 
   #[test]
-  fn profiler_guard_builder_default_keeps_profiler_configuration_empty() -> std::result::Result<(), TestFailure> {
+  fn profiler_guard_builder_default_keeps_profiler_configuration_empty()
+  -> std::result::Result<(), ComparisonFailure<DefaultBuilder, DefaultBuilder>> {
     let builder = ProfilerGuardBuilder::default();
-
-    ensure_eq(
-      &builder.frequency,
-      &99,
-      "default profiler frequency should match legacy sampling rate",
-    )?;
     #[cfg(any(
       target_arch = "x86_64",
       target_arch = "aarch64",
       target_arch = "riscv64",
       target_arch = "loongarch64"
     ))]
-    ensure(
-      builder.blocklist_segments.ranges.is_empty(),
-      "default profiler builder should not block any loaded-library segments",
-    )?;
+    let (blocked, expected_blocked) = (Some(builder.blocklist_segments.ranges.clone()), Some(Vec::new()));
+    #[cfg(not(any(
+      target_arch = "x86_64",
+      target_arch = "aarch64",
+      target_arch = "riscv64",
+      target_arch = "loongarch64"
+    )))]
+    let (blocked, expected_blocked) = (None, None);
     #[cfg(pprof_frame_pointer_backend)]
-    ensure(
-      !builder.on_stack,
-      "default frame-pointer profiler should not use alternate signal stack",
-    )?;
-    Ok(())
+    let (on_stack, expected_on_stack) = (Some(builder.on_stack), Some(false));
+    #[cfg(not(pprof_frame_pointer_backend))]
+    let (on_stack, expected_on_stack) = (None, None);
+
+    ensure_eq(
+      (builder.frequency, blocked, on_stack),
+      (99, expected_blocked, expected_on_stack),
+      "the default profiler builder should use the legacy sampling rate, block no loaded-library segment, and leave the alternate signal \
+       stack off",
+    )
+    .map(drop)
   }
 
   #[cfg(any(
@@ -1030,7 +1171,8 @@ pub mod tests {
     target_arch = "loongarch64"
   ))]
   #[test]
-  fn profiler_guard_builder_frequency_preserves_blocklist_segments() -> std::result::Result<(), TestFailure> {
+  fn profiler_guard_builder_frequency_preserves_blocklist_segments()
+  -> std::result::Result<(), ComparisonFailure<ConfiguredBuilder, ConfiguredBuilder>> {
     let builder = ProfilerGuardBuilder {
       blocklist_segments: BlocklistSegments {
         ranges: vec![(10, 20)]
@@ -1040,15 +1182,16 @@ pub mod tests {
 
     let configured = builder.frequency(250);
 
-    ensure_eq(&configured.frequency, &250, "frequency setter should replace only frequency")?;
-    ensure(
-      configured.blocklist_segments.contains(15),
-      "frequency setter should preserve collected blocklist segments",
+    ensure_eq(
+      (configured.frequency, configured.blocklist_segments.ranges),
+      (250, vec![(10, 20)]),
+      "frequency setter should replace only the frequency and preserve collected blocklist segments",
     )
+    .map(drop)
   }
 
   #[test]
-  fn profiler_guard_builder_configures_report_frequency() -> std::result::Result<(), TestFailure> {
+  fn profiler_guard_builder_configures_report_frequency() -> std::result::Result<(), TestError> {
     let _guard = PROFILER_SIGNAL_TEST_LOCK.lock();
     let profiler = ensure_ok(
       ProfilerGuardBuilder::default().frequency(250).build(),
@@ -1059,40 +1202,47 @@ pub mod tests {
       "profiler guard should build unresolved report",
     )?;
 
-    ensure_eq(&report.timing.frequency, &250, "report timing should use configured frequency")
+    ensure_eq(report.timing.frequency, 250, "report timing should use configured frequency")
+      .map(drop)
+      .map_err(TestError::from)
   }
 
   #[test]
-  fn profiler_guard_builder_rejects_non_positive_frequency() -> std::result::Result<(), TestFailure> {
-    for frequency in [0, -1] {
-      ensure(
+  fn profiler_guard_builder_rejects_non_positive_frequency()
+  -> std::result::Result<(), ComparisonFailure<[Option<String>; 2], [Option<String>; 2]>> {
+    ensure_eq(
+      [0, -1].map(|frequency| {
         ProfilerGuardBuilder::default()
           .frequency(frequency)
           .build()
           .err()
           .map(|err| err.to_string())
-          == Some(format!(
-            "invalid profiler frequency {frequency}; expected a positive sampling frequency"
-          )),
-        "profiler guard builder should reject non-positive frequencies before starting",
-      )?;
-    }
-    Ok(())
+      }),
+      [0, -1].map(|frequency| {
+        Some(format!(
+          "invalid profiler frequency {frequency}; expected a positive sampling frequency"
+        ))
+      }),
+      "profiler guard builder should reject non-positive frequencies before starting",
+    )
+    .map(drop)
   }
 
   #[test]
-  fn profiler_guard_builder_returns_initialization_error_when_global_profiler_state_is_error() -> std::result::Result<(), TestFailure> {
+  fn profiler_guard_builder_returns_initialization_error_when_global_profiler_state_is_error() -> std::result::Result<(), MessageMismatch> {
     let _guard = PROFILER_SIGNAL_TEST_LOCK.lock();
     let _restore = GlobalProfilerStateRestore::replace_with(Err(Error::ProfilerInitialization));
 
-    ensure(
-      ProfilerGuardBuilder::default().build().err().map(|err| err.to_string()) == Some("profiler failed to initialize".to_owned()),
+    ensure_eq(
+      ProfilerGuardBuilder::default().build().err().map(|err| err.to_string()),
+      Some("profiler failed to initialize".to_owned()),
       "profiler guard builder should map stored global profiler errors to initialization failure",
     )
+    .map(drop)
   }
 
   #[test]
-  fn profiler_guard_report_without_timer_uses_default_timing() -> std::result::Result<(), TestFailure> {
+  fn profiler_guard_report_without_timer_uses_default_timing() -> std::result::Result<(), TestError> {
     let profiler_state = RwLock::new(Profiler::new());
     let profiler_guard = ProfilerGuard {
       profiler: &profiler_state,
@@ -1105,30 +1255,31 @@ pub mod tests {
     )?;
 
     ensure_eq(
-      &report.timing.frequency,
-      &1,
-      "profiler guard without timer should use default report frequency",
-    )?;
-    ensure(
-      report.timing.start_time == SystemTime::UNIX_EPOCH,
-      "profiler guard without timer should use default report start time",
-    )?;
-    ensure(
-      report.timing.duration == Default::default(),
-      "profiler guard without timer should use default report duration",
+      (report.timing.frequency, report.timing.start_time, report.timing.duration),
+      (1, SystemTime::UNIX_EPOCH, std::time::Duration::default()),
+      "profiler guard without timer should use the default report frequency, start time and duration",
     )
+    .map(drop)
+    .map_err(TestError::from)
   }
 
   #[test]
-  fn profiler_new_initializes_stopped_empty_state() -> std::result::Result<(), TestFailure> {
+  fn profiler_new_initializes_stopped_empty_state() -> std::result::Result<(), TestError> {
     let profiler = ensure_ok(Profiler::new(), "profiler should initialize")?;
 
-    ensure_eq(&profiler.sample_counter, &0, "new profiler should reset sample counter")?;
-    ensure(!profiler.running, "new profiler should not be running")?;
-    ensure(
-      profiler.old_sigaction.is_none(),
-      "new profiler should not have registered signal state",
+    ensure_eq(
+      (
+        profiler.sample_counter,
+        profiler.running,
+        profiler.sampling_start.is_some(),
+        profiler.old_sigaction.is_some(),
+      ),
+      (0, false, false, false),
+      "a new profiler should have a zero sample counter, not be running, hold no clock readings before sampling starts, and have no \
+       registered signal state",
     )
+    .map(drop)
+    .map_err(TestError::from)
   }
 
   #[cfg(any(
@@ -1138,19 +1289,23 @@ pub mod tests {
     target_arch = "loongarch64"
   ))]
   #[test]
-  fn profiler_uses_blocklist_segments_for_membership() -> std::result::Result<(), TestFailure> {
+  fn profiler_uses_blocklist_segments_for_membership() -> std::result::Result<(), TestError> {
     let mut profiler = ensure_ok(Profiler::new(), "profiler should initialize")?;
     profiler.blocklist_segments = BlocklistSegments {
       ranges: vec![(10, 20)]
     };
 
-    ensure(profiler.is_blocklisted(15), "address inside blocklist segment should be blocked")?;
-    ensure(!profiler.is_blocklisted(10), "profiler blocklist should exclude the start boundary")?;
-    ensure(!profiler.is_blocklisted(20), "profiler blocklist should exclude the end boundary")
+    ensure_eq(
+      [15, 10, 20].map(|address| profiler.is_blocklisted(address)),
+      [true, false, false],
+      "an address inside a blocklist segment should be blocked, and the start and end boundaries should not be",
+    )
+    .map(drop)
+    .map_err(TestError::from)
   }
 
   #[test]
-  fn unregister_signal_handler_without_saved_action_is_noop() -> std::result::Result<(), TestFailure> {
+  fn unregister_signal_handler_without_saved_action_is_noop() -> std::result::Result<(), TestError> {
     let mut profiler = ensure_ok(Profiler::new(), "profiler should initialize")?;
 
     ensure_ok(
@@ -1161,10 +1316,12 @@ pub mod tests {
       profiler.old_sigaction.is_none(),
       "no-op signal unregister should leave saved signal action empty",
     )
+    .map(drop)
+    .map_err(TestError::from)
   }
 
   #[test]
-  fn profiler_guard_drop_tolerates_error_state() -> std::result::Result<(), TestFailure> {
+  fn profiler_guard_drop_tolerates_error_state() -> std::result::Result<(), MessageMismatch> {
     let profiler_state = RwLock::new(Err(Error::ProfilerInitialization));
     {
       let _profiler_guard = ProfilerGuard {
@@ -1173,14 +1330,16 @@ pub mod tests {
       };
     }
 
-    ensure(
-      profiler_state.read().as_ref().err().map(ToString::to_string) == Some("profiler failed to initialize".to_owned()),
+    ensure_eq(
+      profiler_state.read().as_ref().err().map(ToString::to_string),
+      Some("profiler failed to initialize".to_owned()),
       "dropping a profiler guard should tolerate an error profiler state",
     )
+    .map(drop)
   }
 
   #[test]
-  fn profiler_guard_drop_tolerates_stopped_profiler() -> std::result::Result<(), TestFailure> {
+  fn profiler_guard_drop_tolerates_stopped_profiler() -> std::result::Result<(), ComparisonFailure<RunningState, RunningState>> {
     let profiler_state = RwLock::new(Profiler::new());
     {
       let _profiler_guard = ProfilerGuard {
@@ -1189,16 +1348,16 @@ pub mod tests {
       };
     }
 
-    match profiler_state.read().as_ref() {
-      Ok(profiler) => ensure(
-        !profiler.running,
-        "dropping a guard over an already stopped profiler should leave it stopped",
-      ),
-      Err(_) => ensure(
-        false,
-        "dropping a guard over a stopped profiler should not replace it with an error",
-      ),
-    }
+    ensure_eq(
+      profiler_state
+        .read()
+        .as_ref()
+        .map(|profiler| profiler.running)
+        .map_err(ToString::to_string),
+      Ok(false),
+      "dropping a guard over an already stopped profiler should leave it stopped and not replace it with an error",
+    )
+    .map(drop)
   }
 
   #[cfg(any(
@@ -1208,25 +1367,23 @@ pub mod tests {
     target_os = "freebsd"
   ))]
   #[test]
-  fn errno_protector_restores_original_errno() -> std::result::Result<(), TestFailure> {
+  fn errno_protector_restores_original_errno() -> std::result::Result<(), ComparisonFailure<[i32; 2], [i32; 2]>> {
     let _restore_original_errno = ErrnoProtector::new();
     set_current_errno(17);
 
-    {
+    let inside_protected_region = {
       let _protector = ErrnoProtector::new();
       set_current_errno(29);
-      ensure_eq(
-        &current_errno(),
-        &29,
-        "errno changes inside the protected region should remain visible until drop",
-      )?;
-    }
+      current_errno()
+    };
 
     ensure_eq(
-      &current_errno(),
-      &17,
-      "errno protector should restore the value captured at construction",
+      [inside_protected_region, current_errno()],
+      [29, 17],
+      "errno changes inside the protected region should remain visible until drop, and the protector should then restore the value \
+       captured at construction",
     )
+    .map(drop)
   }
 
   #[cfg(any(
@@ -1236,7 +1393,7 @@ pub mod tests {
     target_os = "freebsd"
   ))]
   #[test]
-  fn signal_handler_preserves_errno_when_profiler_lock_is_busy() -> std::result::Result<(), TestFailure> {
+  fn signal_handler_preserves_errno_when_profiler_lock_is_busy() -> std::result::Result<(), SignedMismatch> {
     let _guard = PROFILER_SIGNAL_TEST_LOCK.lock();
     let _restore_original_errno = ErrnoProtector::new();
     let _profiler_lock = PROFILER.write();
@@ -1245,10 +1402,11 @@ pub mod tests {
     perf_signal_handler(0, std::ptr::null_mut(), std::ptr::null_mut());
 
     ensure_eq(
-      &current_errno(),
-      &31,
+      current_errno(),
+      31,
       "signal handler should preserve errno when profiler lock is busy",
     )
+    .map(drop)
   }
 
   #[cfg(any(
@@ -1258,7 +1416,7 @@ pub mod tests {
     target_os = "freebsd"
   ))]
   #[test]
-  fn signal_handler_preserves_errno_when_profiler_state_is_error() -> std::result::Result<(), TestFailure> {
+  fn signal_handler_preserves_errno_when_profiler_state_is_error() -> std::result::Result<(), SignedMismatch> {
     let _guard = PROFILER_SIGNAL_TEST_LOCK.lock();
     let _restore_profiler = GlobalProfilerStateRestore::replace_with(Err(Error::ProfilerInitialization));
     let _restore_original_errno = ErrnoProtector::new();
@@ -1267,88 +1425,106 @@ pub mod tests {
     perf_signal_handler(0, std::ptr::null_mut(), std::ptr::null_mut());
 
     ensure_eq(
-      &current_errno(),
-      &37,
+      current_errno(),
+      37,
       "signal handler should preserve errno when profiler state is an error",
     )
+    .map(drop)
   }
 
   #[test]
-  fn profiler_sample_records_entry_and_init_resets_state() -> std::result::Result<(), TestFailure> {
+  fn profiler_sample_records_entry_and_init_resets_state() -> std::result::Result<(), TestError> {
     let mut profiler = ensure_ok(Profiler::new(), "profiler should initialize")?;
 
-    profiler.sample(SmallVec::new(), b"sample-thread", 77, SystemTime::UNIX_EPOCH);
+    profiler.sample(SmallVec::new(), b"sample-thread", 77, Some(SystemTime::UNIX_EPOCH));
 
-    ensure_eq(&profiler.sample_counter, &1, "sample should increment counter")?;
-    let entries = ensure_ok(profiler.data.try_iter(), "sample entries should iterate")?;
-    ensure_eq(&entries.count(), &1, "sample should add one collector entry")?;
+    let sampled_counter = profiler.sample_counter;
+    let sampled_entries = ensure_ok(profiler.data.try_iter(), "sample entries should iterate")?.count();
 
     ensure_ok(profiler.init(), "profiler init should reset state")?;
 
-    ensure_eq(&profiler.sample_counter, &0, "init should reset sample counter")?;
-    ensure(!profiler.running, "init should leave profiler stopped")?;
+    let reset_entries = ensure_ok(profiler.data.try_iter(), "reset sample entries should iterate")?.count();
     ensure_eq(
-      &ensure_ok(profiler.data.try_iter(), "reset sample entries should iterate")?.count(),
-      &0,
-      "init should reset collector data",
+      (
+        sampled_counter, sampled_entries, profiler.sample_counter, profiler.running, reset_entries,
+      ),
+      (1, 1, 0, false, 0),
+      "one sample should increment the counter and add one collector entry, and init should reset the counter, leave the profiler stopped \
+       and clear the collector data",
     )
+    .map(drop)
+    .map_err(TestError::from)
   }
 
   #[test]
-  fn profiler_start_and_stop_manage_signal_lifecycle_and_invalid_transitions() -> std::result::Result<(), TestFailure> {
+  fn profiler_start_and_stop_manage_signal_lifecycle_and_invalid_transitions() -> std::result::Result<(), TestError> {
     let _guard = PROFILER_SIGNAL_TEST_LOCK.lock();
     let mut profiler = ensure_ok(Profiler::new(), "profiler should initialize")?;
 
-    ensure_ok(profiler.start(), "profiler should start")?;
-    ensure(profiler.running, "started profiler should be running")?;
-    ensure(
+    let sampling_start = ensure_ok(profiler.start(), "profiler should start")?;
+    let started = (
+      profiler.running,
+      profiler
+        .sampling_start
+        .is_some_and(|stored| stored.wall == sampling_start.wall && stored.monotonic == sampling_start.monotonic),
       profiler.old_sigaction.is_some(),
-      "started profiler should save the previous signal action",
-    )?;
-
-    ensure(
-      profiler.start().err().map(|err| err.to_string()) == Some("profiler is already running".to_owned()),
-      "starting a running profiler should fail",
-    )?;
+    );
+    let second_start = profiler.start().err().map(|err| err.to_string());
 
     ensure_ok(profiler.stop(), "profiler should stop")?;
-    ensure(!profiler.running, "stopped profiler should not be running")?;
-    ensure(
-      profiler.old_sigaction.is_none(),
-      "stopped profiler should restore and clear saved signal action",
-    )?;
-    ensure(
-      profiler.stop().err().map(|err| err.to_string()) == Some("profiler is not running".to_owned()),
-      "stopping a stopped profiler should fail",
+    let stopped = (
+      profiler.running,
+      profiler.sampling_start.is_some(),
+      profiler.old_sigaction.is_some(),
+    );
+    let second_stop = profiler.stop().err().map(|err| err.to_string());
+
+    ensure_eq(
+      (started, second_start, stopped, second_stop),
+      (
+        (true, true, true),
+        Some("profiler is already running".to_owned()),
+        (false, false, false),
+        Some("profiler is not running".to_owned()),
+      ),
+      "a started profiler should be running, hold the clock readings it returned and save the previous signal action, and reject a second \
+       start; a stopped profiler should not be running, should clear those clock readings and the saved signal action, and reject a \
+       second stop",
     )
+    .map(drop)
+    .map_err(TestError::from)
   }
 
   #[test]
-  fn profiler_guard_rejects_concurrent_start_and_restarts_after_drop() -> std::result::Result<(), TestFailure> {
+  fn profiler_guard_rejects_concurrent_start_and_restarts_after_drop() -> std::result::Result<(), TestError> {
     let _guard = PROFILER_SIGNAL_TEST_LOCK.lock();
     let first_profiler = ensure_ok(
       ProfilerGuardBuilder::default().frequency(1).build(),
       "first profiler guard should start",
     )?;
 
-    ensure(
-      ProfilerGuardBuilder::default()
-        .frequency(1)
-        .build()
-        .err()
-        .map(|err| err.to_string())
-        == Some("profiler is already running".to_owned()),
-      "second profiler guard should be rejected while the global profiler is running",
-    )?;
+    let rejected = ProfilerGuardBuilder::default()
+      .frequency(1)
+      .build()
+      .err()
+      .map(|err| err.to_string());
 
     drop(first_profiler);
 
-    let restarted_profiler = ensure_ok(
-      ProfilerGuardBuilder::default().frequency(1).build(),
-      "profiler guard should restart after the first guard drops",
-    )?;
-    drop(restarted_profiler);
-    Ok(())
+    let restarted = ProfilerGuardBuilder::default()
+      .frequency(1)
+      .build()
+      .map(drop)
+      .map_err(|err| err.to_string());
+
+    ensure_eq(
+      (rejected, restarted),
+      (Some("profiler is already running".to_owned()), Ok(())),
+      "a second profiler guard should be rejected while the global profiler is running, and a guard should start again after the first \
+       one drops",
+    )
+    .map(drop)
+    .map_err(TestError::from)
   }
 
   #[cfg(any(
@@ -1358,11 +1534,13 @@ pub mod tests {
     target_arch = "loongarch64"
   ))]
   #[test]
-  fn null_signal_context_has_no_instruction_pointer() -> std::result::Result<(), TestFailure> {
-    ensure(
-      signal_context_instruction_pointer(std::ptr::null_mut()).is_none(),
+  fn null_signal_context_has_no_instruction_pointer() -> std::result::Result<(), InstructionPointerMismatch> {
+    ensure_eq(
+      signal_context_instruction_pointer(std::ptr::null_mut()),
+      None,
       "null signal context should not produce an instruction pointer",
     )
+    .map(drop)
   }
 
   #[cfg(any(
@@ -1372,7 +1550,7 @@ pub mod tests {
     target_arch = "loongarch64"
   ))]
   #[test]
-  fn null_signal_context_is_not_blocklisted() -> std::result::Result<(), TestFailure> {
+  fn null_signal_context_is_not_blocklisted() -> std::result::Result<(), TestError> {
     let mut profiler = ensure_ok(Profiler::new(), "profiler should initialize")?;
     profiler.blocklist_segments = BlocklistSegments {
       ranges: vec![(1, usize::MAX)],
@@ -1382,10 +1560,14 @@ pub mod tests {
       !signal_context_is_blocklisted(&profiler, std::ptr::null_mut()),
       "null signal context should not be treated as a blocked sampled address",
     )
+    .map(drop)
+    .map_err(TestError::from)
   }
 
   #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
-  fn linux_signal_context_with_instruction_pointer(ip: usize) -> std::result::Result<libc::ucontext_t, TestFailure> {
+  fn linux_signal_context_with_instruction_pointer(
+    ip: usize,
+  ) -> std::result::Result<libc::ucontext_t, ResultFailure<std::num::TryFromIntError>> {
     let mut context: libc::ucontext_t = unsafe { std::mem::zeroed() };
     let register_index = ensure_ok(
       usize::try_from(libc::REG_RIP),
@@ -1397,18 +1579,21 @@ pub mod tests {
 
   #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
   #[test]
-  fn linux_signal_context_exposes_instruction_pointer() -> std::result::Result<(), TestFailure> {
+  fn linux_signal_context_exposes_instruction_pointer() -> std::result::Result<(), TestError> {
     let mut context = linux_signal_context_with_instruction_pointer(0x1234)?;
 
-    ensure(
-      signal_context_instruction_pointer(std::ptr::addr_of_mut!(context).cast::<libc::c_void>()) == Some(0x1234),
+    ensure_eq(
+      signal_context_instruction_pointer(std::ptr::addr_of_mut!(context).cast::<libc::c_void>()),
+      Some(0x1234),
       "linux signal context should expose RIP as instruction pointer",
     )
+    .map(drop)
+    .map_err(TestError::from)
   }
 
   #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
   #[test]
-  fn linux_signal_context_uses_instruction_pointer_for_blocklist() -> std::result::Result<(), TestFailure> {
+  fn linux_signal_context_uses_instruction_pointer_for_blocklist() -> std::result::Result<(), TestError> {
     let mut profiler = ensure_ok(Profiler::new(), "profiler should initialize")?;
     profiler.blocklist_segments = BlocklistSegments {
       ranges: vec![(0x1000, 0x2000)],
@@ -1419,11 +1604,13 @@ pub mod tests {
       signal_context_is_blocklisted(&profiler, std::ptr::addr_of_mut!(context).cast::<libc::c_void>()),
       "signal context instruction pointer inside blocked segment should be blocked",
     )
+    .map(drop)
+    .map_err(TestError::from)
   }
 
   #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
   #[test]
-  fn signal_handler_skips_blocklisted_context_without_sampling() -> std::result::Result<(), TestFailure> {
+  fn signal_handler_skips_blocklisted_context_without_sampling() -> std::result::Result<(), TestError> {
     let _guard = PROFILER_SIGNAL_TEST_LOCK.lock();
     let mut profiler = ensure_ok(Profiler::new(), "profiler should initialize")?;
     profiler.blocklist_segments = BlocklistSegments {
@@ -1439,15 +1626,18 @@ pub mod tests {
       .as_ref()
       .map(|profiler| profiler.sample_counter)
       .map_err(ToString::to_string);
-    ensure(
-      sample_counter == Ok(0),
+    ensure_eq(
+      sample_counter,
+      Ok(0),
       "signal handler should skip blocklisted contexts before recording a sample",
     )
+    .map(drop)
+    .map_err(TestError::from)
   }
 
   #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
   #[test]
-  fn linux_signal_context_outside_blocklist_is_not_blocklisted() -> std::result::Result<(), TestFailure> {
+  fn linux_signal_context_outside_blocklist_is_not_blocklisted() -> std::result::Result<(), TestError> {
     let mut profiler = ensure_ok(Profiler::new(), "profiler should initialize")?;
     profiler.blocklist_segments = BlocklistSegments {
       ranges: vec![(0x1000, 0x2000)],
@@ -1458,47 +1648,46 @@ pub mod tests {
       !signal_context_is_blocklisted(&profiler, std::ptr::addr_of_mut!(context).cast::<libc::c_void>()),
       "signal context instruction pointer outside blocked segments should not be blocked",
     )
+    .map(drop)
+    .map_err(TestError::from)
   }
 
   #[test]
-  fn frame_collection_stops_at_max_depth() -> std::result::Result<(), TestFailure> {
+  fn frame_collection_stops_at_max_depth() -> std::result::Result<(), ComparisonFailure<DepthLimit, DepthLimit>> {
     let mut frames = SmallVec::<[usize; MAX_DEPTH]>::with_capacity(MAX_DEPTH);
-
-    for frame in 0..MAX_DEPTH {
-      ensure(
-        push_frame_within_max_depth(&mut frames, &frame),
-        "frame collection should accept frames until the max depth is reached",
-      )?;
-    }
-
+    let accepted = (0..MAX_DEPTH)
+      .filter(|frame| push_frame_within_max_depth(&mut frames, frame))
+      .count();
+    let filled_length = frames.len();
     let overflowing_frame = MAX_DEPTH;
-    ensure_eq(&frames.len(), &MAX_DEPTH, "frame collection should reach max depth")?;
-    ensure(
-      !push_frame_within_max_depth(&mut frames, &overflowing_frame),
-      "frame collection should stop when max depth is reached",
-    )?;
+    let overflow_accepted = push_frame_within_max_depth(&mut frames, &overflowing_frame);
+
     ensure_eq(
-      &frames.len(),
-      &MAX_DEPTH,
-      "rejected frames should not change collected frame length",
+      (accepted, filled_length, overflow_accepted, frames.len()),
+      (MAX_DEPTH, MAX_DEPTH, false, MAX_DEPTH),
+      "frame collection should accept frames until the max depth is reached, then reject the next frame without changing the collected \
+       length",
     )
+    .map(drop)
   }
 
   #[test]
-  fn thread_name_fallback_writes_numeric_thread_id() -> std::result::Result<(), TestFailure> {
+  fn thread_name_fallback_writes_numeric_thread_id() -> std::result::Result<(), ComparisonFailure<Option<Vec<u8>>, Option<Vec<u8>>>> {
     let mut name = [0; MAX_THREAD_NAME];
 
     write_thread_name_fallback(12345, &mut name);
 
-    ensure(
-      name[..5] == [49_i8, 50_i8, 51_i8, 52_i8, 53_i8],
+    ensure_eq(
+      name.get(..5).map(thread_name_bytes),
+      Some(b"12345".to_vec()),
       "fallback thread name should contain decimal thread id",
     )
+    .map(drop)
   }
 
   #[cfg(any(target_os = "linux", target_os = "android"))]
   #[test]
-  fn thread_name_fallback_caps_large_thread_ids_at_buffer_width() -> std::result::Result<(), TestFailure> {
+  fn thread_name_fallback_caps_large_thread_ids_at_buffer_width() -> std::result::Result<(), TestError> {
     let large_thread_id = ensure_ok(
       libc::pthread_t::try_from(10_000_000_000_000_000_u128),
       "large thread id should fit pthread_t on linux-like targets",
@@ -1507,17 +1696,18 @@ pub mod tests {
 
     write_thread_name_fallback(large_thread_id, &mut name);
 
-    ensure(
-      name
-        == [
-          49_i8, 48_i8, 48_i8, 48_i8, 48_i8, 48_i8, 48_i8, 48_i8, 48_i8, 48_i8, 48_i8, 48_i8, 48_i8, 48_i8, 48_i8, 48_i8,
-        ],
+    ensure_eq(
+      thread_name_bytes(&name),
+      b"1000000000000000".to_vec(),
       "fallback thread name should fill the fixed-width buffer for very large thread ids",
     )
+    .map(drop)
+    .map_err(TestError::from)
   }
 
   #[test]
-  fn thread_name_fallback_handles_single_digit_and_zero_thread_ids() -> std::result::Result<(), TestFailure> {
+  fn thread_name_fallback_handles_single_digit_and_zero_thread_ids()
+  -> std::result::Result<(), ComparisonFailure<FallbackDigits, FallbackDigits>> {
     let mut single_digit_name = [0; MAX_THREAD_NAME];
     let mut power_of_ten_name = [0; MAX_THREAD_NAME];
     let mut zero_name = [0; MAX_THREAD_NAME];
@@ -1527,50 +1717,54 @@ pub mod tests {
     write_thread_name_fallback(0, &mut zero_name);
 
     ensure_eq(
-      &single_digit_name[0],
-      &55_i8,
-      "single digit fallback thread name should write the ASCII digit",
-    )?;
-    ensure(
-      power_of_ten_name[..2] == [49_i8, 48_i8],
-      "power-of-ten fallback thread name should preserve every decimal digit",
-    )?;
-    ensure_eq(&zero_name[0], &0, "zero fallback thread name should remain an empty C string")
+      (
+        single_digit_name.first().copied().map(thread_name_byte),
+        power_of_ten_name.get(..2).map(thread_name_bytes),
+        zero_name.first().copied().map(thread_name_byte),
+      ),
+      (Some(b'7'), Some(b"10".to_vec()), Some(0_u8)),
+      "fallback thread names should write a single ASCII digit, preserve every decimal digit, and leave id zero an empty C string",
+    )
+    .map(drop)
   }
 
   #[cfg(all(any(target_os = "linux", target_os = "macos"), target_env = "gnu"))]
   #[test]
-  fn write_thread_name_uses_fallback_when_native_lookup_fails() -> std::result::Result<(), TestFailure> {
+  fn write_thread_name_uses_fallback_when_native_lookup_fails() -> std::result::Result<(), BytesMismatch> {
     let mut name = [0; MAX_THREAD_NAME];
 
     write_thread_name_after_native_lookup(12345, &mut name, 1);
 
-    ensure(
-      nul_terminated_thread_name_bytes(&name) == b"12345",
+    ensure_eq(
+      nul_terminated_thread_name_bytes(&name).to_vec(),
+      b"12345".to_vec(),
       "failed native thread-name lookup should write fallback numeric thread id",
     )
+    .map(drop)
   }
 
   #[cfg(all(any(target_os = "linux", target_os = "macos"), target_env = "gnu"))]
   #[test]
-  fn write_thread_name_preserves_native_name_when_lookup_succeeds() -> std::result::Result<(), TestFailure> {
+  fn write_thread_name_preserves_native_name_when_lookup_succeeds() -> std::result::Result<(), BytesMismatch> {
     let mut name = [0; MAX_THREAD_NAME];
     let native_name = b"native-name";
     for (name_byte, source_byte) in name.iter_mut().zip(native_name.iter().copied()) {
-      *name_byte = ensure_ok(libc::c_char::try_from(source_byte), "native thread-name fixture should fit c_char")?;
+      *name_byte = libc::c_char::from_ne_bytes([source_byte]);
     }
 
     write_thread_name_after_native_lookup(12345, &mut name, 0);
 
-    ensure(
-      nul_terminated_thread_name_bytes(&name) == native_name,
+    ensure_eq(
+      nul_terminated_thread_name_bytes(&name).to_vec(),
+      native_name.to_vec(),
       "successful native thread-name lookup should preserve the native name",
     )
+    .map(drop)
   }
 
   #[cfg(all(target_os = "linux", target_env = "gnu"))]
   #[test]
-  fn write_thread_name_reads_native_name_for_current_thread() -> std::result::Result<(), TestFailure> {
+  fn write_thread_name_reads_native_name_for_current_thread() -> std::result::Result<(), TestError> {
     let handle = ensure_ok(
       std::thread::Builder::new().name("pprof-native".to_owned()).spawn(|| {
         let mut name = [0; MAX_THREAD_NAME];
@@ -1581,32 +1775,28 @@ pub mod tests {
       "named thread should spawn",
     )?;
 
-    let name = match handle.join() {
-      Ok(name) => name,
-      Err(_) => {
-        return ensure(false, "named thread should join successfully");
-      }
-    };
-
-    ensure(
-      nul_terminated_thread_name_bytes(&name) == b"pprof-native",
-      "native thread-name lookup should read the current thread name",
+    ensure_that(
+      handle.join().map(|name| nul_terminated_thread_name_bytes(&name).to_vec()),
+      "named thread should join and native thread-name lookup should read the current thread name",
+      |joined| joined.as_ref().is_ok_and(|bytes| bytes == b"pprof-native"),
     )
+    .map(drop)
+    .map_err(TestError::from)
   }
 
-  fn run_no_alloc_during_unwind_probe() -> std::result::Result<(), TestFailure> {
+  fn run_no_alloc_during_unwind_probe() -> std::result::Result<(), TestError> {
     trigger_lazy();
 
     ALLOC.reset_alloc_count();
     let _ignored_alloc = Box::new(1usize);
-    ensure_eq(&ALLOC.alloc_count(), &0, "allocation count should ignore disabled allocations")?;
+    let while_disabled = ALLOC.alloc_count();
 
     ALLOC.reset_alloc_count();
     {
       let _alloc_counter_guard = ALLOC.count_allocations();
       let _counted_alloc = Box::new(1usize);
     }
-    ensure_eq(&ALLOC.alloc_count(), &1, "allocation count should track enabled allocation")?;
+    let while_enabled = ALLOC.alloc_count();
     ALLOC.reset_alloc_count();
 
     let _guard = ensure_ok(ProfilerGuard::new(999), "profiler should start for allocation probe")?;
@@ -1620,9 +1810,12 @@ pub mod tests {
       }
     }
     ensure_eq(
-      &ALLOC.alloc_count(),
-      &1,
-      "unwinding should not allocate beyond the measured allocation",
+      [while_disabled, while_enabled, ALLOC.alloc_count()],
+      [0, 1, 1],
+      "the allocation counter should ignore allocations while disabled and count one while enabled, and unwinding should not allocate \
+       beyond the one measured allocation",
     )
+    .map(drop)
+    .map_err(TestError::from)
   }
 }

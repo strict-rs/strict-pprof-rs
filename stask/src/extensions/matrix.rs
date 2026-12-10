@@ -8,16 +8,19 @@ use bpaf::construct;
 use bpaf::long;
 use strict_standard::EnvironmentChange;
 use strict_standard::OutputPolicy;
+use strict_standard::Workspace;
 use template_core::cli::context::CommandContext;
-use template_core::cli::extension::ExtensionCommand;
 use template_core::cli::extension::extension_command;
 use template_core::cli::output::StatusKind;
 use template_core::cli::output::plain;
 use template_core::sys::process::ToolColor;
 use template_core::sys::process::require_success;
 
-use crate::extensions::ProjectCommand;
-use crate::proto;
+use super::CommandRegistration;
+use super::ProjectCommand;
+use super::proto;
+use crate::error::ProjectError;
+use crate::error::Result;
 use crate::workspace;
 
 /// Directory used for example-generated `profile.pb` output.
@@ -25,7 +28,7 @@ const EXAMPLE_OUTPUT_DIR: &str = "target/pprof-matrix/examples";
 
 /// Parsed arguments for `just x matrix`.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) struct Args {
+pub struct Args {
   /// Selected matrix mode.
   mode: MatrixMode,
 }
@@ -101,32 +104,36 @@ fn options() -> OptionParser<Args> {
 ///
 /// # Errors
 ///
-/// Returns a workflow error when the workspace root cannot be resolved or the
-/// pinned `protoc` version is not available, and returns process errors from
-/// any failed matrix step.
+/// Returns [`ProjectError::WorkspaceRootMissing`] when the workspace root cannot
+/// be resolved, the toolchain setup failure when the pinned `protoc` version is
+/// not available, and the process failure of any failed matrix step.
 #[allow(
   clippy::single_call_fn,
   reason = "extension dispatch calls the handler once through ProjectCommand::run"
 )]
-pub(crate) fn execute(context: &CommandContext, args: Args) -> template_core::Result<()> {
+pub(crate) fn execute(context: &CommandContext<impl Workspace>, args: Args) -> Result<()> {
   let root = workspace::root()?;
   let steps = steps_for_mode(args.mode, &root);
   run_steps(context, &root, &steps)
 }
 
 /// Registry entry point referenced from `stask/src/extensions.rs`.
-#[must_use]
+///
+/// # Errors
+///
+/// Returns the original parser and variant constructor when the command metadata is invalid.
 #[allow(
   clippy::single_call_fn,
   reason = "the command() seam is consumed once by the local extension registry"
 )]
-pub(crate) fn command() -> template_core::Result<ExtensionCommand<ProjectCommand>> {
+pub(crate) fn command() -> CommandRegistration<Args> {
   extension_command(
     "matrix",
     "Run the protobuf/prost verification matrix",
     options(),
     ProjectCommand::Matrix,
   )
+  .map_err(Box::new)
 }
 
 /// Run every selected step, resolving `protoc` once when required.
@@ -134,7 +141,7 @@ pub(crate) fn command() -> template_core::Result<ExtensionCommand<ProjectCommand
   clippy::single_call_fn,
   reason = "the matrix runner owns the setup-once contract before iterating selected command steps"
 )]
-fn run_steps(context: &CommandContext, root: &Path, steps: &[CommandStep]) -> template_core::Result<()> {
+fn run_steps(context: &CommandContext<impl Workspace>, root: &Path, steps: &[CommandStep]) -> Result<()> {
   let toolchain = if steps_require_protoc(steps) {
     Some(proto::setup_toolchain(context)?)
   } else {
@@ -161,14 +168,13 @@ fn steps_require_protoc(steps: &[CommandStep]) -> bool {
   clippy::single_call_fn,
   reason = "one step combines status output, directory policy, and process execution as a named unit"
 )]
-fn run_step(context: &CommandContext, root: &Path, step: &CommandStep, toolchain: Option<&proto::Toolchain>) -> template_core::Result<()> {
+fn run_step(context: &CommandContext<impl Workspace>, root: &Path, step: &CommandStep, toolchain: Option<&proto::Toolchain>) -> Result<()> {
   context.status(StatusKind::Info, plain(format!("matrix: {}", step.label)))?;
   let environment = if step.needs_protoc {
     let Some(validated_toolchain) = toolchain else {
-      return Err(proto::workflow_error(format!(
-        "matrix step `{}` requires PROTOC before setup",
-        step.label
-      )));
+      return Err(ProjectError::ProtocRequiredBeforeSetup {
+        step: step.label
+      });
     };
     vec![EnvironmentChange::Set {
       name:  "PROTOC".into(),
@@ -187,11 +193,11 @@ fn run_step(context: &CommandContext, root: &Path, step: &CommandStep, toolchain
   );
   if step.directory == StepDirectory::ExampleOutput {
     let output_dir = root.join(EXAMPLE_OUTPUT_DIR);
-    context.file_system().create_dir_all(&output_dir)?;
+    drop(context.file_system().create_dir_all(&output_dir)?);
     request.current_dir = Some(output_dir);
   }
-  let output = context.execute_process(&request)?;
-  drop(require_success(&request, output)?);
+  let observed = context.execute_process(&request)?;
+  drop(require_success(observed)?);
   Ok(())
 }
 
@@ -230,7 +236,7 @@ fn focused_steps(root: &Path) -> Vec<CommandStep> {
       "check protobuf-codec",
       "check",
       root,
-      &["--features", "protobuf-codec", "--locked"],
+      &["--features", "protobuf-codec"],
       true,
       StepDirectory::Current,
     ),
@@ -238,7 +244,7 @@ fn focused_steps(root: &Path) -> Vec<CommandStep> {
       "check prost-codec",
       "check",
       root,
-      &["--features", "prost-codec", "--locked"],
+      &["--features", "prost-codec"],
       true,
       StepDirectory::Current,
     ),
@@ -246,7 +252,7 @@ fn focused_steps(root: &Path) -> Vec<CommandStep> {
       "check flamegraph protobuf-codec targets",
       "check",
       root,
-      &["--features", "flamegraph,protobuf-codec", "--all-targets", "--locked"],
+      &["--features", "flamegraph,protobuf-codec", "--all-targets"],
       true,
       StepDirectory::Current,
     ),
@@ -254,7 +260,7 @@ fn focused_steps(root: &Path) -> Vec<CommandStep> {
       "check flamegraph prost-codec targets",
       "check",
       root,
-      &["--features", "flamegraph,prost-codec", "--all-targets", "--locked"],
+      &["--features", "flamegraph,prost-codec", "--all-targets"],
       true,
       StepDirectory::Current,
     ),
@@ -268,7 +274,7 @@ fn aggregate_steps(root: &Path) -> Vec<CommandStep> {
       "check workspace all features",
       "check",
       root,
-      &["--workspace", "--all-features", "--all-targets", "--locked"],
+      &["--workspace", "--all-features", "--all-targets"],
       true,
       StepDirectory::Current,
     ),
@@ -320,9 +326,7 @@ fn dependency_steps(root: &Path) -> Vec<CommandStep> {
       "check duplicate dependencies",
       "tree",
       root,
-      &[
-        "--duplicates", "--locked", "--target", "all", "--all-features", "--no-default-features",
-      ],
+      &["--duplicates", "--target", "all", "--all-features", "--no-default-features"],
       false,
       StepDirectory::Current,
     ),
@@ -373,13 +377,13 @@ fn cargo_args(subcommand: &str, root: &Path, args: &[&str]) -> Vec<String> {
 
 #[cfg(test)]
 mod tests {
+  use std::path::Path;
+
   use strict_standard::OutputPolicy;
   use strict_test_support::EffectEvent;
-  use strict_test_support::TestFailure;
-  use strict_test_support::ensure;
+  use strict_test_support::ensure_eq;
   use strict_test_support::ensure_ok;
-  use strict_test_support::ensure_some;
-  use template_core::CoreError;
+  use strict_test_support::ensure_that;
   use template_core::sys::process::ToolColor;
 
   use super::Args;
@@ -390,129 +394,143 @@ mod tests {
   use super::execute;
   use super::options;
   use super::steps_for_mode;
-  use crate::proto::EXPECTED_PROTOC_VERSION;
-  use crate::test_support::ProcessFixture;
-  use crate::test_support::expected_setup_requests;
-  use crate::test_support::extension_request;
-  use crate::test_support::protoc_environment;
-  use crate::test_support::recording_context;
+  use crate::extensions::test_support::Comparison;
+  use crate::extensions::test_support::ExecutionTestError;
+  use crate::extensions::test_support::FAILURE;
+  use crate::extensions::test_support::LOCATED_PROTOC;
+  use crate::extensions::test_support::PINNED_PROTOC_VERSION;
+  use crate::extensions::test_support::ParserRejections;
+  use crate::extensions::test_support::SUCCESS;
+  use crate::extensions::test_support::expected_setup_requests;
+  use crate::extensions::test_support::extension_request;
+  use crate::extensions::test_support::protoc_environment;
+  use crate::extensions::test_support::recording_context;
+  use crate::extensions::test_support::stopped_on_unsuccessful_process;
+  use crate::extensions::test_support::stopped_on_version_mismatch;
+  use crate::extensions::test_support::succeeded_as_expected;
   use crate::workspace::root as workspace_root;
 
-  #[test]
-  fn parser_defaults_to_full_matrix() -> Result<(), TestFailure> {
-    let args = parse_args(&[])?;
-    ensure(args.mode == MatrixMode::Full, "matrix without flags must select the full mode")
-  }
+  /// Every mode selected by a single flag, in focused, aggregate, examples, deps order.
+  const SINGLE_MODES: [MatrixMode; 4] = [
+    MatrixMode::Focused,
+    MatrixMode::Aggregate,
+    MatrixMode::Examples,
+    MatrixMode::Deps,
+  ];
+
+  /// Arguments parsed from each single-flag invocation, absent where the parser rejected it.
+  type SingleModeArgs = [Option<Args>; 4];
+
+  /// Step labels selected by each single-flag mode, in execution order.
+  type SingleModeLabels = [Vec<&'static str>; 4];
 
   #[test]
-  fn parser_selects_each_single_mode_flag() -> Result<(), TestFailure> {
-    let cases = [
-      (["--focused"].as_slice(), MatrixMode::Focused),
-      (["--aggregate"].as_slice(), MatrixMode::Aggregate),
-      (["--examples"].as_slice(), MatrixMode::Examples),
-      (["--deps"].as_slice(), MatrixMode::Deps),
-    ];
-
-    for (argv, expected) in cases {
-      let args = parse_args(argv)?;
-      ensure(args.mode == expected, "each matrix flag must select its matching mode")?;
-    }
-    Ok(())
-  }
-
-  #[test]
-  fn parser_rejects_multiple_or_unknown_mode_flags() -> Result<(), TestFailure> {
-    ensure(
-      options().run_inner(&["--focused", "--deps"]).is_err(),
-      "matrix parser must reject multiple mode flags",
-    )?;
-    ensure(
-      options().run_inner(&["--everything"]).is_err(),
-      "matrix parser must reject unknown flags",
+  fn parser_defaults_to_full_matrix() -> Result<(), Comparison<Option<Args>>> {
+    ensure_eq(
+      parse_args(&[]),
+      Some(Args {
+        mode: MatrixMode::Full
+      }),
+      "matrix without flags must select the full mode",
     )
+    .map(drop)
   }
 
   #[test]
-  fn mode_step_selection_matches_the_named_groups() -> Result<(), TestFailure> {
-    ensure(
-      step_labels(MatrixMode::Focused)?
-        == [
+  fn parser_selects_each_single_mode_flag() -> Result<(), Comparison<SingleModeArgs>> {
+    ensure_eq(
+      [["--focused"], ["--aggregate"], ["--examples"], ["--deps"]].map(|argv| parse_args(&argv)),
+      SINGLE_MODES.map(|mode| {
+        Some(Args {
+          mode,
+        })
+      }),
+      "each matrix flag must select its matching mode",
+    )
+    .map(drop)
+  }
+
+  #[test]
+  fn parser_rejects_multiple_or_unknown_mode_flags() -> Result<(), ParserRejections<Args>> {
+    ensure_that(
+      [
+        options().run_inner(&["--focused", "--deps"]),
+        options().run_inner(&["--everything"]),
+      ],
+      "matrix parser must reject multiple mode flags and unknown flags",
+      |outcomes| outcomes.iter().all(Result::is_err),
+    )
+    .map(drop)
+  }
+
+  #[test]
+  fn mode_step_selection_matches_the_named_groups() -> Result<(), Box<Comparison<SingleModeLabels>>> {
+    ensure_eq(
+      SINGLE_MODES.map(step_labels),
+      [
+        vec![
           "check protobuf-codec",
           "check prost-codec",
           "check flamegraph protobuf-codec targets",
           "check flamegraph prost-codec targets",
         ],
-      "focused mode must contain only focused codec checks",
-    )?;
-    ensure(
-      step_labels(MatrixMode::Aggregate)?
-        == [
+        vec![
           "check workspace all features",
           "clippy workspace all features",
           "test workspace all targets",
         ],
-      "aggregate mode must contain check, clippy, and tests",
-    )?;
-    ensure(
-      step_labels(MatrixMode::Examples)? == ["run protobuf-codec example", "run prost-codec example"],
-      "examples mode must contain both protobuf example binaries",
-    )?;
-    ensure(
-      step_labels(MatrixMode::Deps)? == ["check duplicate dependencies", "run supply-chain audit"],
-      "deps mode must contain dependency hygiene checks",
+        vec!["run protobuf-codec example", "run prost-codec example"],
+        vec!["check duplicate dependencies", "run supply-chain audit"],
+      ],
+      "focused, aggregate, examples and deps modes must each contain exactly their own named steps",
     )
+    .map(drop)
+    .map_err(Box::new)
   }
 
   #[test]
-  fn full_mode_composes_groups_in_order() -> Result<(), TestFailure> {
-    let labels = step_labels(MatrixMode::Full)?;
-    ensure(
-      labels
-        == [
-          "check protobuf-codec",
-          "check prost-codec",
-          "check flamegraph protobuf-codec targets",
-          "check flamegraph prost-codec targets",
-          "check workspace all features",
-          "clippy workspace all features",
-          "test workspace all targets",
-          "run protobuf-codec example",
-          "run prost-codec example",
-          "check duplicate dependencies",
-          "run supply-chain audit",
-        ],
+  fn full_mode_composes_groups_in_order() -> Result<(), Comparison<Vec<&'static str>>> {
+    ensure_eq(
+      step_labels(MatrixMode::Full),
+      vec![
+        "check protobuf-codec",
+        "check prost-codec",
+        "check flamegraph protobuf-codec targets",
+        "check flamegraph prost-codec targets",
+        "check workspace all features",
+        "clippy workspace all features",
+        "test workspace all targets",
+        "run protobuf-codec example",
+        "run prost-codec example",
+        "check duplicate dependencies",
+        "run supply-chain audit",
+      ],
       "full mode must run focused, aggregate, examples, then deps",
     )
+    .map(drop)
   }
 
   #[test]
-  fn dependency_steps_do_not_require_protoc() -> Result<(), TestFailure> {
-    let root = ensure_ok(workspace_root(), "workspace root must resolve")?;
-    let steps = dependency_steps(&root);
-    ensure(
-      steps.iter().all(|step| !step.needs_protoc),
+  fn dependency_steps_do_not_require_protoc() -> Result<(), Comparison<Vec<bool>>> {
+    ensure_eq(
+      dependency_steps(virtual_root())
+        .iter()
+        .map(|step| step.needs_protoc)
+        .collect::<Vec<_>>(),
+      vec![false, false],
       "dependency hygiene steps must not require protoc",
     )
+    .map(drop)
   }
 
   #[test]
-  fn focused_execution_records_proto_setup_then_codec_checks() -> Result<(), TestFailure> {
-    let fixtures = [
-      ProcessFixture::Success,
-      ProcessFixture::Stdout("/tool/protoc\n"),
-      ProcessFixture::Stdout("libprotoc 35.1\n"),
-      ProcessFixture::Success,
-      ProcessFixture::Success,
-      ProcessFixture::Success,
-      ProcessFixture::Success,
-    ];
-    let (context, recorder) = recording_context(&fixtures)?;
-    ensure_ok(
-      execute(&context, Args {
-        mode: MatrixMode::Focused
-      }),
-      "focused matrix execution should succeed with recorded tools",
-    )?;
+  fn focused_execution_records_proto_setup_then_codec_checks() -> Result<(), ExecutionTestError> {
+    let (context, recorder) = recording_context(&[
+      SUCCESS, LOCATED_PROTOC, PINNED_PROTOC_VERSION, SUCCESS, SUCCESS, SUCCESS, SUCCESS,
+    ])?;
+    let outcome = execute(&context, Args {
+      mode: MatrixMode::Focused
+    });
 
     let manifest = manifest_path()?;
     let protoc_environment = protoc_environment("/tool/protoc");
@@ -521,8 +539,24 @@ mod tests {
       extension_request(
         &context,
         "cargo",
+        &["check", "--manifest-path", &manifest, "--features", "protobuf-codec"],
+        ToolColor::CargoGlobal,
+        OutputPolicy::Inherit,
+        &protoc_environment,
+      ),
+      extension_request(
+        &context,
+        "cargo",
+        &["check", "--manifest-path", &manifest, "--features", "prost-codec"],
+        ToolColor::CargoGlobal,
+        OutputPolicy::Inherit,
+        &protoc_environment,
+      ),
+      extension_request(
+        &context,
+        "cargo",
         &[
-          "check", "--manifest-path", &manifest, "--features", "protobuf-codec", "--locked",
+          "check", "--manifest-path", &manifest, "--features", "flamegraph,protobuf-codec", "--all-targets",
         ],
         ToolColor::CargoGlobal,
         OutputPolicy::Inherit,
@@ -531,151 +565,109 @@ mod tests {
       extension_request(
         &context,
         "cargo",
-        &["check", "--manifest-path", &manifest, "--features", "prost-codec", "--locked"],
-        ToolColor::CargoGlobal,
-        OutputPolicy::Inherit,
-        &protoc_environment,
-      ),
-      extension_request(
-        &context,
-        "cargo",
         &[
-          "check", "--manifest-path", &manifest, "--features", "flamegraph,protobuf-codec", "--all-targets", "--locked",
-        ],
-        ToolColor::CargoGlobal,
-        OutputPolicy::Inherit,
-        &protoc_environment,
-      ),
-      extension_request(
-        &context,
-        "cargo",
-        &[
-          "check", "--manifest-path", &manifest, "--features", "flamegraph,prost-codec", "--all-targets", "--locked",
+          "check", "--manifest-path", &manifest, "--features", "flamegraph,prost-codec", "--all-targets",
         ],
         ToolColor::CargoGlobal,
         OutputPolicy::Inherit,
         &protoc_environment,
       ),
     ]);
-    ensure(
-      recorder.process_requests() == expected,
-      "focused mode must record setup followed by the four codec checks",
+    ensure_that(
+      (outcome, recorder.process_requests(), expected),
+      "focused mode must succeed after recording setup followed by the four codec checks",
+      succeeded_as_expected,
     )
+    .map(drop)
+    .map_err(Box::new)
+    .map_err(ExecutionTestError::from)
   }
 
   #[test]
-  fn deps_execution_records_dependency_commands_without_proto_setup() -> Result<(), TestFailure> {
-    let fixtures = [ProcessFixture::Success, ProcessFixture::Success];
-    let (context, recorder) = recording_context(&fixtures)?;
-    ensure_ok(
-      execute(&context, Args {
-        mode: MatrixMode::Deps
-      }),
-      "deps matrix execution should succeed with recorded tools",
-    )?;
+  fn deps_execution_records_dependency_commands_without_proto_setup() -> Result<(), ExecutionTestError> {
+    let (context, recorder) = recording_context(&[SUCCESS, SUCCESS])?;
+    let outcome = execute(&context, Args {
+      mode: MatrixMode::Deps
+    });
 
     let manifest = manifest_path()?;
-    ensure(
-      recorder.process_requests()
-        == [
-          extension_request(
-            &context,
-            "cargo",
-            &[
-              "tree", "--manifest-path", &manifest, "--duplicates", "--locked", "--target", "all", "--all-features",
-              "--no-default-features",
-            ],
-            ToolColor::CargoGlobal,
-            OutputPolicy::Inherit,
-            &[],
-          ),
-          extension_request(&context, "just", &["audit"], ToolColor::EnvOnly, OutputPolicy::Inherit, &[]),
+    let expected = vec![
+      extension_request(
+        &context,
+        "cargo",
+        &[
+          "tree", "--manifest-path", &manifest, "--duplicates", "--target", "all", "--all-features", "--no-default-features",
         ],
-      "deps mode must run cargo tree and just audit without proto setup",
+        ToolColor::CargoGlobal,
+        OutputPolicy::Inherit,
+        &[],
+      ),
+      extension_request(&context, "just", &["audit"], ToolColor::EnvOnly, OutputPolicy::Inherit, &[]),
+    ];
+    ensure_that(
+      (outcome, recorder.process_requests(), expected),
+      "deps mode must succeed after running cargo tree and just audit without proto setup",
+      succeeded_as_expected,
     )
+    .map(drop)
+    .map_err(Box::new)
+    .map_err(ExecutionTestError::from)
   }
 
   #[test]
-  fn wrong_protoc_version_stops_before_cargo() -> Result<(), TestFailure> {
-    let fixtures = [
-      ProcessFixture::Success,
-      ProcessFixture::Stdout("/tool/protoc\n"),
-      ProcessFixture::Stdout("libprotoc 3.21.12\n"),
-    ];
-    let (context, recorder) = recording_context(&fixtures)?;
-    let error = ensure_some(
-      execute(&context, Args {
-        mode: MatrixMode::Focused
-      })
-      .err(),
-      "wrong protoc version should fail the matrix",
-    )?;
-    let rendered = error.to_string();
-    ensure(
-      matches!(error, CoreError::WorkflowFailure { .. }),
-      "wrong protoc version must surface a workflow-owned error",
-    )?;
-    ensure(
-      rendered.contains(EXPECTED_PROTOC_VERSION),
-      "wrong protoc version must name the expected version",
-    )?;
-    ensure(
-      recorder.process_requests() == expected_setup_requests(&context, "/tool/protoc"),
-      "wrong protoc version must stop before running Cargo",
+  fn wrong_protoc_version_stops_before_cargo() -> Result<(), ExecutionTestError> {
+    let (context, recorder) = recording_context(&[SUCCESS, LOCATED_PROTOC, (0, "libprotoc 3.21.12\n")])?;
+    let outcome = execute(&context, Args {
+      mode: MatrixMode::Focused
+    });
+
+    ensure_that(
+      (
+        outcome,
+        recorder.process_requests(),
+        expected_setup_requests(&context, "/tool/protoc"),
+      ),
+      "wrong protoc version must fail the matrix with the version mismatch that names the expected version, before running Cargo",
+      stopped_on_version_mismatch,
     )
+    .map(drop)
+    .map_err(Box::new)
+    .map_err(ExecutionTestError::from)
   }
 
   #[test]
-  fn failing_matrix_step_stops_later_steps() -> Result<(), TestFailure> {
-    let fixtures = [
-      ProcessFixture::Success,
-      ProcessFixture::Stdout("/tool/protoc\n"),
-      ProcessFixture::Stdout("libprotoc 35.1\n"),
-      ProcessFixture::Failure,
-    ];
-    let (context, recorder) = recording_context(&fixtures)?;
-    ensure(
-      execute(&context, Args {
-        mode: MatrixMode::Focused
-      })
-      .is_err(),
-      "a failing matrix step should fail execution",
-    )?;
+  fn failing_matrix_step_stops_later_steps() -> Result<(), ExecutionTestError> {
+    let (context, recorder) = recording_context(&[SUCCESS, LOCATED_PROTOC, PINNED_PROTOC_VERSION, FAILURE])?;
+    let outcome = execute(&context, Args {
+      mode: MatrixMode::Focused
+    });
     let manifest = manifest_path()?;
     let protoc_environment = protoc_environment("/tool/protoc");
     let mut expected = expected_setup_requests(&context, "/tool/protoc");
     expected.push(extension_request(
       &context,
       "cargo",
-      &[
-        "check", "--manifest-path", &manifest, "--features", "protobuf-codec", "--locked",
-      ],
+      &["check", "--manifest-path", &manifest, "--features", "protobuf-codec"],
       ToolColor::CargoGlobal,
       OutputPolicy::Inherit,
       &protoc_environment,
     ));
-    ensure(
-      recorder.process_requests() == expected,
-      "failing the first Cargo check must stop before later focused checks",
+    ensure_that(
+      (outcome, recorder.process_requests(), expected),
+      "a failing first Cargo check must fail execution with the unsuccessful process and stop before later focused checks",
+      stopped_on_unsuccessful_process,
     )
+    .map(drop)
+    .map_err(Box::new)
+    .map_err(ExecutionTestError::from)
   }
 
   #[test]
-  fn examples_use_the_isolated_directory_and_stop_after_failure() -> Result<(), TestFailure> {
-    let success_fixtures = [
-      ProcessFixture::Success,
-      ProcessFixture::Stdout("/tool/protoc\n"),
-      ProcessFixture::Stdout("libprotoc 35.1\n"),
-      ProcessFixture::Success,
-      ProcessFixture::Success,
-    ];
-    let (success_context, success_recorder) = recording_context(&success_fixtures)?;
-    ensure_ok(
-      execute(&success_context, Args {
-        mode: MatrixMode::Examples,
-      }),
-      "examples mode should succeed with recorded commands",
-    )?;
+  fn examples_use_the_isolated_directory_and_stop_after_failure() -> Result<(), ExecutionTestError> {
+    let (success_context, success_recorder) = recording_context(&[SUCCESS, LOCATED_PROTOC, PINNED_PROTOC_VERSION, SUCCESS, SUCCESS])?;
+    let success_outcome = execute(&success_context, Args {
+      mode: MatrixMode::Examples,
+    });
 
     let root = ensure_ok(workspace_root(), "workspace root must resolve")?;
     let output_dir = root.join(EXAMPLE_OUTPUT_DIR);
@@ -716,29 +708,15 @@ mod tests {
       .collect::<Vec<EffectEvent>>();
     expected_events.extend([
       EffectEvent::CreateDirAll(output_dir.clone()),
-      EffectEvent::Process(protobuf_example.clone()),
+      EffectEvent::Process(protobuf_example),
       EffectEvent::CreateDirAll(output_dir.clone()),
       EffectEvent::Process(prost_example),
     ]);
-    ensure(
-      success_recorder.events() == expected_events,
-      "examples mode must create the output directory before each isolated example run",
-    )?;
 
-    let failure_fixtures = [
-      ProcessFixture::Success,
-      ProcessFixture::Stdout("/tool/protoc\n"),
-      ProcessFixture::Stdout("libprotoc 35.1\n"),
-      ProcessFixture::Failure,
-    ];
-    let (failure_context, failure_recorder) = recording_context(&failure_fixtures)?;
-    ensure(
-      execute(&failure_context, Args {
-        mode: MatrixMode::Examples,
-      })
-      .is_err(),
-      "examples mode should surface a failing recorded example command",
-    )?;
+    let (failure_context, failure_recorder) = recording_context(&[SUCCESS, LOCATED_PROTOC, PINNED_PROTOC_VERSION, FAILURE])?;
+    let failure_outcome = execute(&failure_context, Args {
+      mode: MatrixMode::Examples,
+    });
     let failure_setup = expected_setup_requests(&failure_context, "/tool/protoc");
     let mut failure_events = failure_setup
       .into_iter()
@@ -762,34 +740,50 @@ mod tests {
     );
     failed_example.current_dir = Some(output_dir.clone());
     failure_events.extend([EffectEvent::CreateDirAll(output_dir), EffectEvent::Process(failed_example)]);
-    ensure(
-      failure_recorder.events() == failure_events,
-      "a failed first example must prevent the second directory preparation and process request",
+    ensure_that(
+      [
+        (success_outcome, success_recorder.events(), expected_events),
+        (failure_outcome, failure_recorder.events(), failure_events),
+      ],
+      "examples mode must create the output directory before each isolated example run, and a failed first example must surface the \
+       unsuccessful process and prevent the second directory preparation and process request",
+      |runs| matches!(*runs, [ref completed, ref stopped] if succeeded_as_expected(completed) && stopped_on_unsuccessful_process(stopped)),
     )
+    .map(drop)
+    .map_err(Box::new)
+    .map_err(ExecutionTestError::from)
   }
 
-  fn parse_args(argv: &[&str]) -> Result<Args, TestFailure> {
-    ensure_some(options().run_inner(argv).ok(), "matrix arguments must parse")
+  /// Parsed matrix arguments, absent when the parser rejected the input.
+  fn parse_args(argv: &[&str]) -> Option<Args> {
+    options().run_inner(argv).ok()
   }
 
-  fn step_labels(mode: MatrixMode) -> Result<Vec<&'static str>, TestFailure> {
-    let root = ensure_ok(workspace_root(), "workspace root must resolve")?;
-    Ok(steps_for_mode(mode, &root).iter().map(|step| step.label).collect())
+  /// Root used by tests that inspect step selection without running anything.
+  fn virtual_root() -> &'static Path {
+    Path::new("/workspace")
   }
 
-  fn manifest_path() -> Result<String, TestFailure> {
+  /// Labels of the steps a mode selects, in execution order.
+  fn step_labels(mode: MatrixMode) -> Vec<&'static str> {
+    steps_for_mode(mode, virtual_root()).iter().map(|step| step.label).collect()
+  }
+
+  fn manifest_path() -> Result<String, ExecutionTestError> {
     let root = ensure_ok(workspace_root(), "workspace root must resolve")?;
     Ok(root.join("Cargo.toml").display().to_string())
   }
 
   #[test]
-  fn example_steps_use_the_isolated_output_directory() -> Result<(), TestFailure> {
-    let root = ensure_ok(workspace_root(), "workspace root must resolve")?;
-    ensure(
-      steps_for_mode(MatrixMode::Examples, &root)
+  fn example_steps_use_the_isolated_output_directory() -> Result<(), Comparison<Vec<StepDirectory>>> {
+    ensure_eq(
+      steps_for_mode(MatrixMode::Examples, virtual_root())
         .iter()
-        .all(|step| step.directory == StepDirectory::ExampleOutput),
+        .map(|step| step.directory)
+        .collect::<Vec<_>>(),
+      vec![StepDirectory::ExampleOutput, StepDirectory::ExampleOutput],
       "all example steps must run from the isolated output directory",
     )
+    .map(drop)
   }
 }

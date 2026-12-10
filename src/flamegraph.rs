@@ -260,16 +260,40 @@ mod tests {
   use std::time::Duration;
   use std::time::SystemTime;
 
-  use strict_test_support::TestFailure;
-  use strict_test_support::ensure;
-  use strict_test_support::ensure_contains;
-  use strict_test_support::ensure_lacks;
+  use strict_test_support::ComparisonFailure;
+  use strict_test_support::Expect;
+  use strict_test_support::ExpectationBatchFailure;
+  use strict_test_support::PredicateFailure;
+  use strict_test_support::ResultFailure;
+  use strict_test_support::ensure_eq;
+  use strict_test_support::ensure_expectations;
   use strict_test_support::ensure_ok;
+  use strict_test_support::ensure_that;
 
   use super::*;
   use crate::Frames;
   use crate::frames::Symbol;
   use crate::timer::ReportTiming;
+
+  /// Native fixture and assertion failures of tests that render a report and inspect its SVG.
+  #[derive(Debug, thiserror::Error)]
+  enum TestError {
+    /// The flamegraph could not be rendered.
+    #[error(transparent)]
+    Render(#[from] ResultFailure<Error>),
+    /// The rendered SVG violated a presence or absence expectation.
+    #[error(transparent)]
+    Svg(#[from] ExpectationBatchFailure<String, &'static str, std::vec::IntoIter<Expect<&'static str>>>),
+    /// Two renders of one report differed.
+    #[error(transparent)]
+    Renders(#[from] ComparisonFailure<String, String>),
+    /// A label was rendered a different number of times.
+    #[error(transparent)]
+    Occurrences(#[from] ComparisonFailure<usize, usize>),
+  }
+
+  /// Two rendered option failures, absent when the options were accepted.
+  type MessageMismatch = ComparisonFailure<Option<String>, Option<String>>;
 
   fn symbol(name: &str) -> Symbol {
     Symbol {
@@ -285,7 +309,7 @@ mod tests {
       frames:           stack_path.iter().rev().map(|name| vec![symbol(name)]).collect(),
       thread_name:      thread_name.to_owned(),
       thread_id:        7,
-      sample_timestamp: SystemTime::UNIX_EPOCH,
+      sample_timestamp: None,
     }
   }
 
@@ -313,33 +337,43 @@ mod tests {
   }
 
   #[test]
-  fn default_options_match_public_contract() -> std::result::Result<(), TestFailure> {
-    let options = Options::default();
-
-    ensure(options.image_width == Some(1200), "default image width should be 1200")?;
-    ensure(options.frame_height == 16, "default frame height should be 16")?;
-    ensure(options.font_size == 12, "default font size should be 12")?;
-    ensure(options.font_family == "Verdana", "default font family should be Verdana")?;
-    ensure(options.title == "Flamegraph", "default title should be Flamegraph")?;
-    ensure(options.min_frame_width == 1, "default minimum frame width should be one")
+  fn default_options_match_public_contract() -> std::result::Result<(), ComparisonFailure<Options, Options>> {
+    ensure_eq(
+      Options::default(),
+      Options {
+        image_width:     Some(1200),
+        frame_height:    16,
+        font_size:       12,
+        font_family:     "Verdana".to_owned(),
+        title:           "Flamegraph".to_owned(),
+        min_frame_width: 1,
+      },
+      "default options should be a 1200-pixel image, 16-pixel frames, 12-pixel Verdana text, the Flamegraph title and a one-pixel minimum \
+       frame width",
+    )
+    .map(drop)
   }
 
   #[test]
-  fn renders_report_as_svg() -> std::result::Result<(), TestFailure> {
+  fn renders_report_as_svg() -> std::result::Result<(), TestError> {
     let report = report(vec![(frames("worker-thread", &["parent", "leaf"]), 3)]);
 
     let svg = ensure_ok(render(&report), "flamegraph should render")?;
 
-    ensure_contains(&svg, "<svg", "svg root should be present")?;
-    ensure_contains(&svg, DEFAULT_TITLE, "default title should be present")?;
-    ensure_contains(&svg, "worker-thread", "thread label should be present")?;
-    ensure_contains(&svg, "parent", "parent symbol should be present")?;
-    ensure_contains(&svg, "leaf", "leaf symbol should be present")?;
-    ensure_contains(&svg, "<rect", "sample rectangles should be present")
+    ensure_expectations(svg, vec![
+      Expect::Present("<svg", "svg root should be present"),
+      Expect::Present(DEFAULT_TITLE, "default title should be present"),
+      Expect::Present("worker-thread", "thread label should be present"),
+      Expect::Present("parent", "parent symbol should be present"),
+      Expect::Present("leaf", "leaf symbol should be present"),
+      Expect::Present("<rect", "sample rectangles should be present"),
+    ])
+    .map(drop)
+    .map_err(TestError::from)
   }
 
   #[test]
-  fn default_width_is_used_when_image_width_is_none() -> std::result::Result<(), TestFailure> {
+  fn default_width_is_used_when_image_width_is_none() -> std::result::Result<(), TestError> {
     let report = report(vec![(frames("worker-thread", &["parent"]), 1)]);
     let options = Options {
       image_width: None,
@@ -348,11 +382,16 @@ mod tests {
 
     let svg = ensure_ok(render_with_options(&report, &options), "flamegraph should render")?;
 
-    ensure_contains(&svg, "width=\"1200\"", "none image width should use default width")
+    ensure_expectations(svg, vec![Expect::Present(
+      "width=\"1200\"",
+      "none image width should use default width",
+    )])
+    .map(drop)
+    .map_err(TestError::from)
   }
 
   #[test]
-  fn custom_title_and_font_options_are_rendered() -> std::result::Result<(), TestFailure> {
+  fn custom_title_and_font_options_are_rendered() -> std::result::Result<(), TestError> {
     let report = report(vec![(frames("worker-thread", &["parent"]), 1)]);
     let options = Options {
       font_size: 14,
@@ -363,13 +402,17 @@ mod tests {
 
     let svg = ensure_ok(render_with_options(&report, &options), "flamegraph should render")?;
 
-    ensure_contains(&svg, "Custom profile", "custom title should be rendered")?;
-    ensure_contains(&svg, "font-family=\"monospace\"", "custom font family should be rendered")?;
-    ensure_contains(&svg, "font-size=\"14\"", "custom font size should be rendered")
+    ensure_expectations(svg, vec![
+      Expect::Present("Custom profile", "custom title should be rendered"),
+      Expect::Present("font-family=\"monospace\"", "custom font family should be rendered"),
+      Expect::Present("font-size=\"14\"", "custom font size should be rendered"),
+    ])
+    .map(drop)
+    .map_err(TestError::from)
   }
 
   #[test]
-  fn renders_identical_reports_deterministically() -> std::result::Result<(), TestFailure> {
+  fn renders_identical_reports_deterministically() -> std::result::Result<(), TestError> {
     let report = report(vec![
       (frames("worker-b", &["parent", "child-b"]), 2),
       (frames("worker-a", &["parent", "child-a"]), 1),
@@ -378,26 +421,32 @@ mod tests {
     let first_svg = ensure_ok(render(&report), "first flamegraph should render")?;
     let second_svg = ensure_ok(render(&report), "second flamegraph should render")?;
 
-    ensure(first_svg == second_svg, "same report should render the same svg bytes")
+    ensure_eq(first_svg, second_svg, "same report should render the same svg bytes")
+      .map(drop)
+      .map_err(TestError::from)
   }
 
   #[test]
-  fn aggregates_stacks_with_shared_parent() -> std::result::Result<(), TestFailure> {
+  fn aggregates_stacks_with_shared_parent() -> std::result::Result<(), TestError> {
     let report = report(vec![
       (frames("worker-thread", &["parent", "child-a"]), 2),
       (frames("worker-thread", &["parent", "child-b"]), 1),
     ]);
 
-    let svg = ensure_ok(render(&report), "flamegraph should render")?;
+    let rendered = ensure_ok(render(&report), "flamegraph should render")?;
 
-    ensure_contains(&svg, "parent", "shared parent should be rendered")?;
-    ensure_contains(&svg, "child-a", "first child should be rendered")?;
-    ensure_contains(&svg, "child-b", "second child should be rendered")?;
-    ensure(svg.matches("parent").count() == 1, "shared parent label should render once")
+    let (svg, _present) = ensure_expectations(rendered, vec![
+      Expect::Present("parent", "shared parent should be rendered"),
+      Expect::Present("child-a", "first child should be rendered"),
+      Expect::Present("child-b", "second child should be rendered"),
+    ])?;
+    ensure_eq(svg.matches("parent").count(), 1, "shared parent label should render once")
+      .map(drop)
+      .map_err(TestError::from)
   }
 
   #[test]
-  fn renders_sample_counts_as_proportional_widths() -> std::result::Result<(), TestFailure> {
+  fn renders_sample_counts_as_proportional_widths() -> std::result::Result<(), TestError> {
     let report = report(vec![
       (frames("worker-thread", &["parent", "child-a"]), 2),
       (frames("worker-thread", &["parent", "child-b"]), 1),
@@ -409,13 +458,17 @@ mod tests {
 
     let svg = ensure_ok(render_with_options(&report, &options), "flamegraph should render")?;
 
-    ensure_contains(&svg, "width=\"300\"", "thread and shared parent should span all samples")?;
-    ensure_contains(&svg, "width=\"200\"", "two-count child should receive two thirds of width")?;
-    ensure_contains(&svg, "width=\"100\"", "one-count child should receive one third of width")
+    ensure_expectations(svg, vec![
+      Expect::Present("width=\"300\"", "thread and shared parent should span all samples"),
+      Expect::Present("width=\"200\"", "two-count child should receive two thirds of width"),
+      Expect::Present("width=\"100\"", "one-count child should receive one third of width"),
+    ])
+    .map(drop)
+    .map_err(TestError::from)
   }
 
   #[test]
-  fn ignores_non_positive_samples() -> std::result::Result<(), TestFailure> {
+  fn ignores_non_positive_samples() -> std::result::Result<(), TestError> {
     let report = report(vec![
       (frames("positive-thread", &["positive-symbol"]), 1),
       (frames("zero-thread", &["zero-symbol"]), 0),
@@ -424,14 +477,18 @@ mod tests {
 
     let svg = ensure_ok(render(&report), "flamegraph should render")?;
 
-    ensure_contains(&svg, "positive-thread", "positive sample should render")?;
-    ensure_contains(&svg, "positive-symbol", "positive stack should render")?;
-    ensure_lacks(&svg, "zero-symbol", "zero-count sample should not render")?;
-    ensure_lacks(&svg, "negative-symbol", "negative-count sample should not render")
+    ensure_expectations(svg, vec![
+      Expect::Present("positive-thread", "positive sample should render"),
+      Expect::Present("positive-symbol", "positive stack should render"),
+      Expect::Absent("zero-symbol", "zero-count sample should not render"),
+      Expect::Absent("negative-symbol", "negative-count sample should not render"),
+    ])
+    .map(drop)
+    .map_err(TestError::from)
   }
 
   #[test]
-  fn culls_frames_below_minimum_width() -> std::result::Result<(), TestFailure> {
+  fn culls_frames_below_minimum_width() -> std::result::Result<(), TestError> {
     let report = report(vec![(frames("worker-a", &["child-a"]), 1), (frames("worker-b", &["child-b"]), 1)]);
     let options = Options {
       image_width: Some(10),
@@ -441,11 +498,16 @@ mod tests {
 
     let svg = ensure_ok(render_with_options(&report, &options), "flamegraph should render")?;
 
-    ensure_lacks(&svg, "sample-frame", "frames narrower than min width should be culled")
+    ensure_expectations(svg, vec![Expect::Absent(
+      "sample-frame",
+      "frames narrower than min width should be culled",
+    )])
+    .map(drop)
+    .map_err(TestError::from)
   }
 
   #[test]
-  fn omits_labels_that_do_not_fit_narrow_frames() -> std::result::Result<(), TestFailure> {
+  fn omits_labels_that_do_not_fit_narrow_frames() -> std::result::Result<(), TestError> {
     let long_symbol = "very_long_symbol_name_that_cannot_fit";
     let report = report(vec![(frames("worker-thread", &[long_symbol]), 1)]);
     let options = Options {
@@ -456,86 +518,88 @@ mod tests {
 
     let svg = ensure_ok(render_with_options(&report, &options), "flamegraph should render")?;
 
-    ensure_contains(&svg, "sample-frame", "narrow frames should still render rectangles")?;
-    ensure_lacks(&svg, long_symbol, "label text should be omitted when it does not fit")
+    ensure_expectations(svg, vec![
+      Expect::Present("sample-frame", "narrow frames should still render rectangles"),
+      Expect::Absent(long_symbol, "label text should be omitted when it does not fit"),
+    ])
+    .map(drop)
+    .map_err(TestError::from)
   }
 
   #[test]
-  fn renders_empty_report_as_minimal_svg() -> std::result::Result<(), TestFailure> {
+  fn renders_empty_report_as_minimal_svg() -> std::result::Result<(), TestError> {
     let svg = ensure_ok(render(&report(Vec::new())), "empty flamegraph should render")?;
 
-    ensure_contains(&svg, "<svg", "svg root should be present")?;
-    ensure_contains(&svg, DEFAULT_TITLE, "default title should be present")?;
-    ensure_lacks(&svg, "sample-frame", "empty report should not contain sample rectangles")
+    ensure_expectations(svg, vec![
+      Expect::Present("<svg", "svg root should be present"),
+      Expect::Present(DEFAULT_TITLE, "default title should be present"),
+      Expect::Absent("sample-frame", "empty report should not contain sample rectangles"),
+    ])
+    .map(drop)
+    .map_err(TestError::from)
   }
 
   #[test]
-  fn rejects_zero_image_width() -> std::result::Result<(), TestFailure> {
+  fn rejects_zero_image_width() -> std::result::Result<(), MessageMismatch> {
     let options = Options {
       image_width: Some(0),
       ..Options::default()
     };
 
-    ensure(
+    ensure_eq(
       write_report(&report(Vec::new()), Vec::new(), &options)
         .err()
-        .map(|err| err.to_string())
-        == Some("invalid flamegraph options: image_width must be greater than zero".to_owned()),
+        .map(|err| err.to_string()),
+      Some("invalid flamegraph options: image_width must be greater than zero".to_owned()),
       "zero image width should be rejected",
     )
+    .map(drop)
   }
 
   #[test]
-  fn rejects_zero_dimensions() -> std::result::Result<(), TestFailure> {
-    for (options, expected_error) in [
-      (
-        Options {
-          frame_height: 0,
-          ..Options::default()
-        },
-        "invalid flamegraph options: frame_height must be greater than zero",
-      ),
-      (
-        Options {
-          font_size: 0,
-          ..Options::default()
-        },
-        "invalid flamegraph options: font_size must be greater than zero",
-      ),
-      (
-        Options {
-          min_frame_width: 0,
-          ..Options::default()
-        },
-        "invalid flamegraph options: min_frame_width must be greater than zero",
-      ),
-    ] {
-      ensure(
+  fn rejects_zero_dimensions() -> std::result::Result<(), ComparisonFailure<[Option<String>; 3], [Option<String>; 3]>> {
+    let zeroed = [
+      Options {
+        frame_height: 0,
+        ..Options::default()
+      },
+      Options {
+        font_size: 0,
+        ..Options::default()
+      },
+      Options {
+        min_frame_width: 0,
+        ..Options::default()
+      },
+    ];
+
+    ensure_eq(
+      zeroed.map(|options| {
         write_report(&report(Vec::new()), Vec::new(), &options)
           .err()
           .map(|err| err.to_string())
-          == Some(expected_error.to_owned()),
-        "zero flamegraph dimension should be rejected",
-      )?;
-    }
-    Ok(())
+      }),
+      ["frame_height", "font_size", "min_frame_width"]
+        .map(|field| Some(format!("invalid flamegraph options: {field} must be greater than zero"))),
+      "each zero flamegraph dimension should be rejected by name",
+    )
+    .map(drop)
   }
 
   #[test]
-  fn maps_writer_failures() -> std::result::Result<(), TestFailure> {
+  fn maps_writer_failures() -> std::result::Result<(), PredicateFailure<Result<()>>> {
     let report = report(vec![(frames("worker-thread", &["parent"]), 1)]);
 
-    let error = report.flamegraph(FailingWriter).err();
-
-    ensure_contains(
-      &error.as_ref().map(ToString::to_string).unwrap_or_default(),
-      "failed to write flamegraph SVG",
-      "writer failure should map to flamegraph output error",
-    )?;
-    ensure(
-      error.as_ref().and_then(std::error::Error::source).is_some(),
-      "writer failure should preserve source error",
+    ensure_that(
+      report.flamegraph(FailingWriter),
+      "writer failure should map to the flamegraph output error and preserve its source error",
+      |outcome| {
+        outcome
+          .as_ref()
+          .is_err_and(|error| error.to_string().contains("failed to write flamegraph SVG") && std::error::Error::source(error).is_some())
+      },
     )
+    .map(drop)
   }
 
   struct FailingWriter;

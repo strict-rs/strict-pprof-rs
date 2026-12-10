@@ -61,3 +61,4 @@ Thumbs.db
 # Env overrides
 .envrc
 .direnv/
+!/Cargo.lock

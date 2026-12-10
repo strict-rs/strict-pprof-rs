@@ -79,11 +79,29 @@ pub fn log_report(report: &Report) {
 #[cfg(all(test, any(feature = "prost-codec", feature = "protobuf-codec")))]
 mod tests {
   use parking_lot::Mutex;
-  use strict_test_support::TestFailure;
-  use strict_test_support::ensure;
+  use strict_test_support::PredicateFailure;
+  use strict_test_support::ResultFailure;
   use strict_test_support::ensure_ok;
+  use strict_test_support::ensure_that;
 
   use super::*;
+
+  /// Native fixture and assertion failures of the profile-output helper tests.
+  #[derive(Debug, thiserror::Error)]
+  enum TestError {
+    /// A fixture directory or file operation failed.
+    #[error(transparent)]
+    Io(#[from] FixtureFailure),
+    /// The profile-output helper returned a different outcome.
+    #[error(transparent)]
+    Written(#[from] PredicateFailure<ExampleResult<()>>),
+    /// The profile-output helper failed or left different bytes in the profile output.
+    #[error(transparent)]
+    Output(#[from] PredicateFailure<(ExampleResult<()>, std::io::Result<Vec<u8>>)>),
+  }
+
+  /// A fixture directory or file operation that failed with its original I/O error.
+  type FixtureFailure = ResultFailure<std::io::Error>;
 
   static CURRENT_DIR_LOCK: Mutex<()> = Mutex::new(());
 
@@ -92,7 +110,7 @@ mod tests {
   }
 
   impl CurrentDirGuard {
-    fn enter(path: &std::path::Path) -> std::result::Result<Self, TestFailure> {
+    fn enter(path: &std::path::Path) -> std::result::Result<Self, FixtureFailure> {
       let previous = ensure_ok(std::env::current_dir(), "current directory should be readable")?;
       ensure_ok(std::env::set_current_dir(path), "test current directory should be entered")?;
       Ok(Self {
@@ -108,33 +126,36 @@ mod tests {
   }
 
   #[test]
-  fn write_profile_bytes_writes_profile_pb_in_current_directory() -> std::result::Result<(), TestFailure> {
+  fn write_profile_bytes_writes_profile_pb_in_current_directory() -> std::result::Result<(), TestError> {
     let _guard = CURRENT_DIR_LOCK.lock();
     let dir = ensure_ok(tempfile::tempdir(), "tempdir should be created")?;
     let _current_dir = CurrentDirGuard::enter(dir.path())?;
 
-    ensure(
-      write_profile_bytes(b"profile-bytes").is_ok(),
-      "profile bytes helper should write without error",
-    )?;
+    let written = write_profile_bytes(b"profile-bytes");
+    let profile = std::fs::read("profile.pb");
 
-    let profile = ensure_ok(std::fs::read("profile.pb"), "profile output should be readable")?;
-    ensure(
-      profile == b"profile-bytes",
-      "profile bytes helper should write content to profile.pb",
+    ensure_that(
+      (written, profile),
+      "profile bytes helper should write its content to profile.pb without error",
+      |observed| observed.0.is_ok() && matches!(observed.1, Ok(ref bytes) if bytes == b"profile-bytes"),
     )
+    .map(drop)
+    .map_err(TestError::from)
   }
 
   #[test]
-  fn write_profile_bytes_reports_error_when_profile_path_is_directory() -> std::result::Result<(), TestFailure> {
+  fn write_profile_bytes_reports_error_when_profile_path_is_directory() -> std::result::Result<(), TestError> {
     let _guard = CURRENT_DIR_LOCK.lock();
     let dir = ensure_ok(tempfile::tempdir(), "tempdir should be created")?;
     let _current_dir = CurrentDirGuard::enter(dir.path())?;
     ensure_ok(std::fs::create_dir("profile.pb"), "directory should occupy profile output path")?;
 
-    ensure(
-      write_profile_bytes(b"profile-bytes").is_err(),
+    ensure_that(
+      write_profile_bytes(b"profile-bytes"),
       "profile bytes helper should report an error when profile.pb cannot be created as a file",
+      Result::is_err,
     )
+    .map(drop)
+    .map_err(TestError::from)
   }
 }

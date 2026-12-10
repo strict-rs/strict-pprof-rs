@@ -98,13 +98,39 @@ struct FramePointerLayout {
 
 #[cfg(test)]
 mod tests {
-  use strict_test_support::TestFailure;
+  use strict_test_support::ComparisonFailure;
+  use strict_test_support::ConditionFailure;
+  #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+  use strict_test_support::OptionFailure;
+  #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+  use strict_test_support::ResultFailure;
   use strict_test_support::ensure;
   use strict_test_support::ensure_eq;
+  #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
   use strict_test_support::ensure_ok;
+  #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
   use strict_test_support::ensure_some;
 
   use super::*;
+
+  /// Native fixture and assertion failures of the synthetic frame-pointer chain tests.
+  #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+  #[derive(Debug, thiserror::Error)]
+  enum TestError {
+    /// A fixture address or register index did not fit its native type.
+    #[error(transparent)]
+    Conversion(#[from] ContextFailure),
+    /// The unaligned fixture size overflowed.
+    #[error(transparent)]
+    Size(#[from] OptionFailure<usize>),
+    /// The trace visited different return addresses.
+    #[error(transparent)]
+    Trace(#[from] ComparisonFailure<Vec<usize>, Vec<usize>>),
+  }
+
+  /// A signal-context fixture value that did not fit its native type.
+  #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+  type ContextFailure = ResultFailure<std::num::TryFromIntError>;
 
   #[repr(C, align(64))]
   struct AlignToSixtyFour([u8; 64]);
@@ -116,15 +142,15 @@ mod tests {
   }
 
   #[test]
-  fn test_read_ptr_aligned() -> std::result::Result<(), TestFailure> {
+  fn test_read_ptr_aligned() -> std::result::Result<(), ComparisonFailure<u8, u8>> {
     let x = AlignToSixtyFour::default();
     let ptr = &x.0[0] as *const u8;
     let actual = unsafe { read_ptr(ptr) };
-    ensure_eq(&actual, &x.0[0], "aligned pointer read should return byte")
+    ensure_eq(actual, x.0[0], "aligned pointer read should return byte").map(drop)
   }
 
   #[test]
-  fn test_read_ptr_unaligned() -> std::result::Result<(), TestFailure> {
+  fn test_read_ptr_unaligned() -> std::result::Result<(), ComparisonFailure<usize, usize>> {
     let mut x = AlignToSixtyFour::default();
     let expected = usize::MAX / 2;
     for (target_byte, source_byte) in x.0[1..9].iter_mut().zip(expected.to_ne_bytes()) {
@@ -132,11 +158,11 @@ mod tests {
     }
     let ptr: *const usize = unsafe { std::mem::transmute(&x.0[1] as *const u8) };
     let actual = unsafe { read_ptr(ptr) };
-    ensure_eq(&actual, &expected, "unaligned pointer read should return usize")
+    ensure_eq(actual, expected, "unaligned pointer read should return usize").map(drop)
   }
 
   #[test]
-  fn trace_returns_without_null_context() -> std::result::Result<(), TestFailure> {
+  fn trace_returns_without_null_context() -> std::result::Result<(), ConditionFailure> {
     let mut frame_seen = false;
 
     <Trace as super::super::Trace>::trace(std::ptr::null_mut(), |_| {
@@ -144,7 +170,7 @@ mod tests {
       true
     });
 
-    ensure(!frame_seen, "null frame-pointer context should not invoke callbacks")
+    ensure(!frame_seen, "null frame-pointer context should not invoke callbacks").map(drop)
   }
 
   #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
@@ -157,7 +183,7 @@ mod tests {
   fn trace_from_start_frame_pointer<F>(
     start_frame: *mut FramePointerLayout,
     mut callback: F,
-  ) -> std::result::Result<Vec<usize>, TestFailure>
+  ) -> std::result::Result<Vec<usize>, ContextFailure>
   where
     F: FnMut(&Frame) -> bool,
   {
@@ -178,7 +204,7 @@ mod tests {
   }
 
   #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
-  fn trace_test_frame_pointer_chain<F>(chain: TestFramePointerChain, callback: F) -> std::result::Result<Vec<usize>, TestFailure>
+  fn trace_test_frame_pointer_chain<F>(chain: TestFramePointerChain, callback: F) -> std::result::Result<Vec<usize>, ContextFailure>
   where
     F: FnMut(&Frame) -> bool,
   {
@@ -222,48 +248,59 @@ mod tests {
 
   #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
   #[test]
-  fn trace_walks_valid_frame_pointer_chain() -> std::result::Result<(), TestFailure> {
+  fn trace_walks_valid_frame_pointer_chain() -> std::result::Result<(), TestError> {
     let ips = trace_test_frame_pointer_chain(TestFramePointerChain::Increasing, |_| true)?;
 
-    ensure(
-      ips == vec![0x1111, 0x2222],
+    ensure_eq(
+      ips,
+      vec![0x1111, 0x2222],
       "frame-pointer trace should walk linked frame pointers in order",
     )
+    .map(drop)
+    .map_err(TestError::from)
   }
 
   #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
   #[test]
-  fn trace_stops_when_callback_returns_false() -> std::result::Result<(), TestFailure> {
+  fn trace_stops_when_callback_returns_false() -> std::result::Result<(), TestError> {
     let ips = trace_test_frame_pointer_chain(TestFramePointerChain::Increasing, |_| false)?;
 
-    ensure(ips == vec![0x1111], "frame-pointer trace should stop when callback returns false")
+    ensure_eq(ips, vec![0x1111], "frame-pointer trace should stop when callback returns false")
+      .map(drop)
+      .map_err(TestError::from)
   }
 
   #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
   #[test]
-  fn trace_stops_before_decreasing_frame_pointer() -> std::result::Result<(), TestFailure> {
+  fn trace_stops_before_decreasing_frame_pointer() -> std::result::Result<(), TestError> {
     let ips = trace_test_frame_pointer_chain(TestFramePointerChain::Decreasing, |_| true)?;
 
-    ensure(
-      ips == vec![0x2222],
+    ensure_eq(
+      ips,
+      vec![0x2222],
       "frame-pointer trace should stop before walking to a lower frame pointer",
     )
+    .map(drop)
+    .map_err(TestError::from)
   }
 
   #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
   #[test]
-  fn trace_stops_before_invalid_start_frame_pointer() -> std::result::Result<(), TestFailure> {
+  fn trace_stops_before_invalid_start_frame_pointer() -> std::result::Result<(), TestError> {
     let ips = trace_from_start_frame_pointer(std::ptr::null_mut(), |_| true)?;
 
-    ensure(
-      ips.is_empty(),
+    ensure_eq(
+      ips,
+      Vec::new(),
       "valid frame-pointer context with an invalid starting frame pointer should not invoke callbacks",
     )
+    .map(drop)
+    .map_err(TestError::from)
   }
 
   #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
   #[test]
-  fn trace_reads_unaligned_frame_pointer_layout() -> std::result::Result<(), TestFailure> {
+  fn trace_reads_unaligned_frame_pointer_layout() -> std::result::Result<(), TestError> {
     let byte_count = ensure_some(
       std::mem::size_of::<FramePointerLayout>().checked_add(1),
       "unaligned frame-pointer fixture size should fit usize",
@@ -279,9 +316,12 @@ mod tests {
 
     let ips = trace_from_start_frame_pointer(frame_pointer, |_| true)?;
 
-    ensure(
-      ips == vec![0x3333],
+    ensure_eq(
+      ips,
+      vec![0x3333],
       "frame-pointer trace should read a misaligned frame-pointer record with the unaligned reader",
     )
+    .map(drop)
+    .map_err(TestError::from)
   }
 }

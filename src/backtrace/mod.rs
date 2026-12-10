@@ -155,14 +155,26 @@ cfg_if::cfg_if! {
 mod tests {
   use std::path::PathBuf;
 
-  use strict_test_support::TestFailure;
-  use strict_test_support::ensure;
+  use strict_test_support::ComparisonFailure;
   use strict_test_support::ensure_eq;
-  use strict_test_support::ensure_some;
 
   use super::*;
 
+  /// Name bytes, address, line number and filename a symbol exposes.
+  type SymbolMetadata = (Option<Vec<u8>>, Option<*mut c_void>, Option<u32>, Option<PathBuf>);
+  /// Two symbol metadata observations that differed.
+  type MetadataMismatch = ComparisonFailure<SymbolMetadata, SymbolMetadata>;
+  /// Two counts or instruction pointers that differed.
+  type CountMismatch = ComparisonFailure<usize, usize>;
+  /// Two symbol addresses that differed.
+  type AddressMismatch = ComparisonFailure<*mut c_void, *mut c_void>;
+
   static TEST_SYMBOL_ANCHOR: u8 = 0;
+
+  /// Every metadata field a symbol exposes through the crate's `Symbol` trait.
+  fn symbol_metadata(symbol: &impl Symbol) -> SymbolMetadata {
+    (symbol.name(), symbol.addr(), symbol.lineno(), symbol.filename())
+  }
 
   fn test_symbol_address() -> *mut c_void {
     std::ptr::addr_of!(TEST_SYMBOL_ANCHOR).cast_mut().cast::<c_void>()
@@ -290,28 +302,32 @@ mod tests {
   }
 
   #[test]
-  fn frame_helpers_delegate_to_frame_trait_methods() -> std::result::Result<(), TestFailure> {
+  fn frame_helpers_delegate_to_frame_trait_methods()
+  -> std::result::Result<(), ComparisonFailure<(usize, *mut c_void), (usize, *mut c_void)>> {
     let frame = test_frame(0x1234, test_symbol_address());
 
-    ensure_eq(&frame_ip(&frame), &0x1234, "frame ip helper should delegate to Frame::ip")?;
-    ensure(
-      frame_symbol_address(&frame) == test_symbol_address(),
-      "frame symbol address helper should delegate to Frame::symbol_address",
+    ensure_eq(
+      (frame_ip(&frame), frame_symbol_address(&frame)),
+      (0x1234, test_symbol_address()),
+      "frame helpers should delegate to Frame::ip and Frame::symbol_address",
     )
+    .map(drop)
   }
 
   #[test]
-  fn frame_helpers_preserve_null_symbol_addresses() -> std::result::Result<(), TestFailure> {
+  fn frame_helpers_preserve_null_symbol_addresses() -> std::result::Result<(), AddressMismatch> {
     let frame = test_frame(0x1234, std::ptr::null_mut());
 
-    ensure(
-      frame_symbol_address(&frame).is_null(),
+    ensure_eq(
+      frame_symbol_address(&frame),
+      std::ptr::null_mut(),
       "frame symbol address helper should preserve null backend symbol addresses",
     )
+    .map(drop)
   }
 
   #[test]
-  fn trace_default_init_is_a_noop_for_backends_without_initialization() -> std::result::Result<(), TestFailure> {
+  fn trace_default_init_is_a_noop_for_backends_without_initialization() -> std::result::Result<(), CountMismatch> {
     <DefaultInitTrace as Trace>::init();
     let mut frames_seen = 0usize;
 
@@ -320,11 +336,11 @@ mod tests {
       true
     });
 
-    ensure_eq(&frames_seen, &1, "default Trace::init should not block tracing")
+    ensure_eq(frames_seen, 1, "default Trace::init should not block tracing").map(drop)
   }
 
   #[test]
-  fn trace_callback_controls_iteration() -> std::result::Result<(), TestFailure> {
+  fn trace_callback_controls_iteration() -> std::result::Result<(), ComparisonFailure<[usize; 2], [usize; 2]>> {
     let mut stopped_after_first = 0usize;
     <TwoFrameTrace as Trace>::trace(std::ptr::null_mut(), |_| {
       stopped_after_first = stopped_after_first.saturating_add(1);
@@ -338,19 +354,16 @@ mod tests {
     });
 
     ensure_eq(
-      &stopped_after_first,
-      &1,
-      "trace callback returning false should stop iteration after the current frame",
-    )?;
-    ensure_eq(
-      &continued_until_end,
-      &2,
-      "trace callback returning true should continue through available frames",
+      [stopped_after_first, continued_until_end],
+      [1, 2],
+      "a callback returning false should stop after the current frame, and one returning true should continue through every available \
+       frame",
     )
+    .map(drop)
   }
 
   #[test]
-  fn backtrace_symbol_access_adapter_preserves_present_metadata() -> std::result::Result<(), TestFailure> {
+  fn backtrace_symbol_access_adapter_preserves_present_metadata() -> std::result::Result<(), MetadataMismatch> {
     let symbol = TestBacktraceSymbolAccess(BacktraceSymbolMetadata {
       name:     Some(b"native_symbol".to_vec()),
       addr:     Some(test_symbol_address()),
@@ -358,26 +371,21 @@ mod tests {
       filename: Some(PathBuf::from("src/native.rs")),
     });
 
-    ensure(
-      Symbol::name(&symbol) == Some(b"native_symbol".to_vec()),
-      "backtrace adapter should preserve native symbol name bytes",
-    )?;
-    ensure(
-      Symbol::addr(&symbol) == Some(test_symbol_address()),
-      "backtrace adapter should preserve native symbol address",
-    )?;
-    ensure(
-      Symbol::lineno(&symbol) == Some(19),
-      "backtrace adapter should preserve native line number",
-    )?;
-    ensure(
-      Symbol::filename(&symbol) == Some(PathBuf::from("src/native.rs")),
-      "backtrace adapter should preserve native filename",
+    ensure_eq(
+      symbol_metadata(&symbol),
+      (
+        Some(b"native_symbol".to_vec()),
+        Some(test_symbol_address()),
+        Some(19),
+        Some(PathBuf::from("src/native.rs")),
+      ),
+      "backtrace adapter should preserve native symbol name bytes, address, line number and filename",
     )
+    .map(drop)
   }
 
   #[test]
-  fn backtrace_symbol_access_adapter_preserves_absent_metadata() -> std::result::Result<(), TestFailure> {
+  fn backtrace_symbol_access_adapter_preserves_absent_metadata() -> std::result::Result<(), MetadataMismatch> {
     let symbol = TestBacktraceSymbolAccess(BacktraceSymbolMetadata {
       name:     None,
       addr:     None,
@@ -385,26 +393,16 @@ mod tests {
       filename: None,
     });
 
-    ensure(
-      Symbol::name(&symbol).is_none(),
-      "backtrace adapter should preserve absent symbol names",
-    )?;
-    ensure(
-      Symbol::addr(&symbol).is_none(),
-      "backtrace adapter should preserve absent symbol addresses",
-    )?;
-    ensure(
-      Symbol::lineno(&symbol).is_none(),
-      "backtrace adapter should preserve absent line numbers",
-    )?;
-    ensure(
-      Symbol::filename(&symbol).is_none(),
-      "backtrace adapter should preserve absent filenames",
+    ensure_eq(
+      symbol_metadata(&symbol),
+      (None, None, None, None),
+      "backtrace adapter should preserve absent symbol names, addresses, line numbers and filenames",
     )
+    .map(drop)
   }
 
   #[test]
-  fn symbol_trait_exposes_present_metadata() -> std::result::Result<(), TestFailure> {
+  fn symbol_trait_exposes_present_metadata() -> std::result::Result<(), MetadataMismatch> {
     let symbol = TestSymbol {
       label:   b"test_symbol",
       address: test_symbol_address(),
@@ -412,62 +410,58 @@ mod tests {
       file:    "src/backtrace/mod.rs",
     };
 
-    ensure(
-      symbol.name() == Some(b"test_symbol".to_vec()),
-      "symbol trait should expose present names as bytes",
-    )?;
-    ensure(
-      symbol.addr() == Some(test_symbol_address()),
-      "symbol trait should expose present addresses",
-    )?;
-    ensure(symbol.lineno() == Some(7), "symbol trait should expose present line numbers")?;
-    ensure(
-      symbol.filename() == Some(PathBuf::from("src/backtrace/mod.rs")),
-      "symbol trait should expose present filenames",
+    ensure_eq(
+      symbol_metadata(&symbol),
+      (
+        Some(b"test_symbol".to_vec()),
+        Some(test_symbol_address()),
+        Some(7),
+        Some(PathBuf::from("src/backtrace/mod.rs")),
+      ),
+      "symbol trait should expose present names as bytes, addresses, line numbers and filenames",
     )
+    .map(drop)
   }
 
   #[test]
-  fn symbol_trait_allows_absent_metadata() -> std::result::Result<(), TestFailure> {
-    let symbol = EmptySymbol;
-
-    ensure(symbol.name().is_none(), "symbol trait should allow absent names")?;
-    ensure(symbol.addr().is_none(), "symbol trait should allow absent addresses")?;
-    ensure(symbol.lineno().is_none(), "symbol trait should allow absent line numbers")?;
-    ensure(symbol.filename().is_none(), "symbol trait should allow absent filenames")
+  fn symbol_trait_allows_absent_metadata() -> std::result::Result<(), MetadataMismatch> {
+    ensure_eq(
+      symbol_metadata(&EmptySymbol),
+      (None, None, None, None),
+      "symbol trait should allow absent names, addresses, line numbers and filenames",
+    )
+    .map(drop)
   }
 
   #[test]
-  fn test_frame_resolves_configured_symbol_metadata() -> std::result::Result<(), TestFailure> {
+  fn test_frame_resolves_configured_symbol_metadata() -> std::result::Result<(), ComparisonFailure<Vec<SymbolMetadata>, Vec<SymbolMetadata>>>
+  {
     let frame = test_frame(0x1234, test_symbol_address());
     let mut symbols = Vec::new();
 
-    frame.resolve_symbol(|symbol| symbols.push(symbol.clone()));
+    frame.resolve_symbol(|symbol| symbols.push(symbol_metadata(symbol)));
 
-    let symbol = ensure_some(symbols.first(), "test frame should resolve configured symbol")?;
-    ensure(
-      symbol.name() == Some(b"test_symbol".to_vec()),
-      "resolved test symbol should expose its name",
-    )?;
-    ensure(
-      symbol.addr() == Some(test_symbol_address()),
-      "resolved test symbol should expose its address",
-    )?;
-    ensure(symbol.lineno() == Some(7), "resolved test symbol should expose its line number")?;
-    ensure(
-      symbol.filename() == Some(PathBuf::from("src/backtrace/mod.rs")),
-      "resolved test symbol should expose its filename",
+    ensure_eq(
+      symbols,
+      vec![(
+        Some(b"test_symbol".to_vec()),
+        Some(test_symbol_address()),
+        Some(7),
+        Some(PathBuf::from("src/backtrace/mod.rs")),
+      )],
+      "test frame should resolve exactly its configured symbol with its name, address, line number and filename",
     )
+    .map(drop)
   }
 
   #[cfg(any(pprof_framehop_backend, pprof_frame_pointer_backend))]
   #[test]
-  fn backtrace_frame_exposes_instruction_pointer() -> std::result::Result<(), TestFailure> {
+  fn backtrace_frame_exposes_instruction_pointer() -> std::result::Result<(), CountMismatch> {
     let frame = BacktraceFrame {
       ip: 0x1234
     };
 
-    ensure_eq(&frame_ip(&frame), &0x1234, "shared backend frame should expose its ip")
+    ensure_eq(frame_ip(&frame), 0x1234, "shared backend frame should expose its ip").map(drop)
   }
 
   #[cfg(all(
@@ -475,11 +469,13 @@ mod tests {
     not(any(target_os = "macos", target_os = "ios"))
   ))]
   #[test]
-  fn non_apple_symbol_address_resolves_null_instruction_pointer_to_null() -> std::result::Result<(), TestFailure> {
-    ensure(
-      symbol_address_from_ip(0).is_null(),
+  fn non_apple_symbol_address_resolves_null_instruction_pointer_to_null() -> std::result::Result<(), AddressMismatch> {
+    ensure_eq(
+      symbol_address_from_ip(0),
+      std::ptr::null_mut(),
       "non-apple backend symbol address should preserve null instruction pointers as null",
     )
+    .map(drop)
   }
 
   #[cfg(all(
@@ -487,14 +483,16 @@ mod tests {
     any(target_os = "macos", target_os = "ios")
   ))]
   #[test]
-  fn apple_backtrace_frame_uses_instruction_pointer_as_symbol_address() -> std::result::Result<(), TestFailure> {
+  fn apple_backtrace_frame_uses_instruction_pointer_as_symbol_address() -> std::result::Result<(), CountMismatch> {
     let frame = BacktraceFrame {
       ip: 0x1234
     };
 
-    ensure(
-      frame_symbol_address(&frame).addr() == 0x1234,
+    ensure_eq(
+      frame_symbol_address(&frame).addr(),
+      0x1234,
       "apple backend frame should use instruction pointer as symbol address",
     )
+    .map(drop)
   }
 }

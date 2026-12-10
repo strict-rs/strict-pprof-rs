@@ -10,7 +10,7 @@ use build_support::selected_backend_cfg;
 enum BuildError {
   #[error("environment variable {name} is unavailable: {source}")]
   Env {
-    name: &'static str,
+    name:   &'static str,
     source: std::env::VarError,
   },
   #[error("{0}")]
@@ -23,7 +23,10 @@ enum BuildError {
 }
 
 fn env_var(name: &'static str) -> Result<String, BuildError> {
-  std::env::var(name).map_err(|source| BuildError::Env { name, source })
+  std::env::var(name).map_err(|source| BuildError::Env {
+    name,
+    source,
+  })
 }
 
 fn emit_cargo_directive(directive: &str) -> Result<(), BuildError> {

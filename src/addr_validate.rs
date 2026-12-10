@@ -139,107 +139,132 @@ pub fn validate(addr: *const libc::c_void) -> bool {
 #[cfg(test)]
 mod test {
   use parking_lot::Mutex;
-  use strict_test_support::TestFailure;
+  use strict_test_support::ComparisonFailure;
+  use strict_test_support::ConditionFailure;
+  use strict_test_support::PredicateFailure;
+  use strict_test_support::ResultFailure;
   use strict_test_support::ensure;
   use strict_test_support::ensure_eq;
   use strict_test_support::ensure_ok;
+  use strict_test_support::ensure_that;
 
   use super::*;
+
+  /// Native fixture and assertion failures produced by the validation-pipe tests.
+  #[derive(Debug, thiserror::Error)]
+  enum TestError {
+    /// A pipe operation failed with its original errno.
+    #[error(transparent)]
+    Pipe(#[from] ResultFailure<Errno>),
+    /// An opened pipe stored a closed descriptor or did not deliver the written byte.
+    #[error(transparent)]
+    Transfer(#[from] PredicateFailure<PipeTransfer>),
+    /// A readable address did not validate or left no probe byte in the pipe.
+    #[error(transparent)]
+    Probe(#[from] PredicateFailure<(bool, nix::Result<usize>)>),
+    /// Validation did not succeed or did not reopen both pipe descriptors.
+    #[error(transparent)]
+    Reopened(#[from] PredicateFailure<(bool, RawFd, RawFd)>),
+  }
+
+  /// Read and write results for one rejected descriptor pair.
+  type RejectedDescriptors = [nix::Result<usize>; 2];
+  /// Stored read and write descriptors, the results of writing and reading one byte through them,
+  /// and the byte read back.
+  type PipeTransfer = (RawFd, RawFd, nix::Result<usize>, nix::Result<usize>, [u8; 1]);
 
   static VALIDATE_LOCK: Mutex<()> = Mutex::new(());
 
   #[test]
-  fn raw_fd_helpers_reject_negative_descriptors() -> std::result::Result<(), TestFailure> {
+  fn raw_fd_helpers_reject_negative_descriptors() -> std::result::Result<(), ComparisonFailure<RejectedDescriptors, RejectedDescriptors>> {
     let mut read_buf = [0_u8; 1];
     let write_buf = [1_u8; 1];
 
-    ensure(
-      read_raw_fd(-1, &mut read_buf).err() == Some(Errno::EBADF),
-      "negative read file descriptors should be rejected before borrowing",
-    )?;
-    ensure(
-      write_raw_fd(-1, &write_buf).err() == Some(Errno::EBADF),
-      "negative write file descriptors should be rejected before borrowing",
+    ensure_eq(
+      [read_raw_fd(-1, &mut read_buf), write_raw_fd(-1, &write_buf)],
+      [Err(Errno::EBADF), Err(Errno::EBADF)],
+      "negative read and write file descriptors should be rejected before borrowing",
     )
+    .map(drop)
   }
 
   #[test]
-  fn open_pipe_installs_connected_read_write_descriptors() -> std::result::Result<(), TestFailure> {
+  fn open_pipe_installs_connected_read_write_descriptors() -> std::result::Result<(), TestError> {
     let _guard = VALIDATE_LOCK.lock();
     ensure_ok(open_pipe(), "validation pipe should open")?;
     let read_fd = MEM_VALIDATE_PIPE.read_fd.load(Ordering::SeqCst);
     let write_fd = MEM_VALIDATE_PIPE.write_fd.load(Ordering::SeqCst);
     let mut received = [0_u8; 1];
+    let written = write_raw_fd(write_fd, &[42]);
+    let read = read_raw_fd(read_fd, &mut received);
 
-    ensure(read_fd >= 0, "opened validation pipe should store a read descriptor")?;
-    ensure(write_fd >= 0, "opened validation pipe should store a write descriptor")?;
-    ensure_eq(
-      &ensure_ok(write_raw_fd(write_fd, &[42]), "validation pipe should accept a byte")?,
-      &1,
-      "validation pipe write should report one byte",
-    )?;
-    ensure_eq(
-      &ensure_ok(read_raw_fd(read_fd, &mut received), "validation pipe should return a byte")?,
-      &1,
-      "validation pipe read should report one byte",
-    )?;
-    ensure(
-      received == [42],
-      "validation pipe read descriptor should receive bytes written to its paired write descriptor",
+    ensure_that(
+      (read_fd, write_fd, written, read, received),
+      "an opened validation pipe should store open descriptors and deliver one written byte to its paired read descriptor",
+      |transfer| transfer.0 >= 0 && transfer.1 >= 0 && transfer.2 == Ok(1) && transfer.3 == Ok(1) && transfer.4 == [42],
     )
+    .map(drop)
+    .map_err(TestError::from)
   }
 
   #[test]
-  fn validate_writes_probe_bytes_for_readable_address() -> std::result::Result<(), TestFailure> {
+  fn validate_writes_probe_bytes_for_readable_address() -> std::result::Result<(), TestError> {
     let _guard = VALIDATE_LOCK.lock();
     let readable = 0usize;
     let mut probe_bytes = [0_u8; 64];
 
     ensure_ok(open_pipe(), "validation pipe should open")?;
-    ensure(
-      validate(&readable as *const _ as *const libc::c_void),
-      "readable stack address should validate",
-    )?;
-
+    let validated = validate(&readable as *const _ as *const libc::c_void);
     let read_fd = MEM_VALIDATE_PIPE.read_fd.load(Ordering::SeqCst);
-    let bytes = ensure_ok(
-      read_raw_fd(read_fd, &mut probe_bytes),
-      "successful validation should leave probe bytes readable from the pipe",
-    )?;
-    ensure(bytes > 0, "successful validation should write at least one probe byte to the pipe")
+    let probe = read_raw_fd(read_fd, &mut probe_bytes);
+
+    ensure_that(
+      (validated, probe),
+      "a readable stack address should validate and leave at least one probe byte readable from the pipe",
+      |observation| observation.0 && matches!(observation.1, Ok(count) if count > 0),
+    )
+    .map(drop)
+    .map_err(TestError::from)
   }
 
   #[test]
-  fn validate_stack() -> std::result::Result<(), TestFailure> {
+  fn validate_stack() -> std::result::Result<(), ConditionFailure> {
     let _guard = VALIDATE_LOCK.lock();
     let i = 0;
 
-    ensure(validate(&i as *const _ as *const libc::c_void), "stack address should validate")
+    ensure(validate(&i as *const _ as *const libc::c_void), "stack address should validate").map(drop)
   }
 
   #[test]
-  fn validate_heap() -> std::result::Result<(), TestFailure> {
+  fn validate_heap() -> std::result::Result<(), ComparisonFailure<usize, usize>> {
     let _guard = VALIDATE_LOCK.lock();
     let vec = vec![0; 1000];
 
-    for i in vec.iter() {
-      ensure(validate(i as *const _ as *const libc::c_void), "heap address should validate")?;
-    }
-    Ok(())
-  }
-
-  #[test]
-  fn failed_validate() -> std::result::Result<(), TestFailure> {
-    let _guard = VALIDATE_LOCK.lock();
-    ensure(!validate(std::ptr::null::<libc::c_void>()), "null pointer should not validate")?;
-    ensure(
-      !validate(-1_i32 as usize as *const libc::c_void),
-      "invalid address should not validate",
+    ensure_eq(
+      vec.iter().filter(|i| validate(*i as *const _ as *const libc::c_void)).count(),
+      vec.len(),
+      "every heap address should validate",
     )
+    .map(drop)
   }
 
   #[test]
-  fn validate_recovers_after_pipe_descriptors_are_closed() -> std::result::Result<(), TestFailure> {
+  fn failed_validate() -> std::result::Result<(), ComparisonFailure<[bool; 2], [bool; 2]>> {
+    let _guard = VALIDATE_LOCK.lock();
+
+    ensure_eq(
+      [
+        validate(std::ptr::null::<libc::c_void>()),
+        validate(-1_i32 as usize as *const libc::c_void),
+      ],
+      [false, false],
+      "a null pointer and an invalid address should not validate",
+    )
+    .map(drop)
+  }
+
+  #[test]
+  fn validate_recovers_after_pipe_descriptors_are_closed() -> std::result::Result<(), TestError> {
     let _guard = VALIDATE_LOCK.lock();
     let i = 0;
 
@@ -249,14 +274,18 @@ mod test {
     close_raw_fd(read_fd);
     close_raw_fd(write_fd);
 
-    ensure(validate(&i as *const _ as *const libc::c_void), "validation should reopen the pipe")?;
-    ensure(
-      MEM_VALIDATE_PIPE.read_fd.load(Ordering::SeqCst) >= 0,
-      "read file descriptor should be reopened",
-    )?;
-    ensure(
-      MEM_VALIDATE_PIPE.write_fd.load(Ordering::SeqCst) >= 0,
-      "write file descriptor should be reopened",
+    let validated = validate(&i as *const _ as *const libc::c_void);
+
+    ensure_that(
+      (
+        validated,
+        MEM_VALIDATE_PIPE.read_fd.load(Ordering::SeqCst),
+        MEM_VALIDATE_PIPE.write_fd.load(Ordering::SeqCst),
+      ),
+      "validation should succeed after reopening both closed pipe descriptors",
+      |observation| observation.0 && observation.1 >= 0 && observation.2 >= 0,
     )
+    .map(drop)
+    .map_err(TestError::from)
   }
 }

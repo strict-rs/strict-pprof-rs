@@ -24,8 +24,16 @@ use crate::backtrace::TraceImpl;
 use crate::backtrace::frame_ip;
 use crate::backtrace::frame_symbol_address;
 
-pub(crate) fn current_system_time() -> SystemTime {
-  SystemTime::from(chrono::Utc::now())
+/// Sample the wall clock once as a host system time.
+///
+/// # Errors
+///
+/// Returns [`crate::Error::WallClock`] when the clock cannot be read or its sample does not fit
+/// the calendar, and [`crate::Error::WallClockRange`] when the host cannot represent the sampled
+/// instant.
+pub(crate) fn current_system_time() -> crate::Result<SystemTime> {
+  let sampled = chrono::Utc::try_now()?;
+  Ok(SystemTime::try_from(sampled)?)
 }
 
 fn copy_thread_name(thread_name_bytes: &[u8]) -> ([u8; MAX_THREAD_NAME], usize) {
@@ -153,7 +161,9 @@ pub struct UnresolvedFrames {
   pub thread_name:        [u8; MAX_THREAD_NAME],
   pub thread_name_length: usize,
   pub thread_id:          u64,
-  pub sample_timestamp:   SystemTime,
+  /// Wall-clock time of the sample, absent for a placeholder entry or when the sampling start
+  /// plus the elapsed monotonic time is not a representable system time.
+  pub sample_timestamp:   Option<SystemTime>,
 }
 
 impl Default for UnresolvedFrames {
@@ -164,7 +174,7 @@ impl Default for UnresolvedFrames {
       thread_name: [0; MAX_THREAD_NAME],
       thread_name_length: 0,
       thread_id: 0,
-      sample_timestamp: current_system_time(),
+      sample_timestamp: None,
     }
   }
 }
@@ -176,7 +186,12 @@ impl Debug for UnresolvedFrames {
 }
 
 impl UnresolvedFrames {
-  pub fn new(frames: SmallVec<[<TraceImpl as Trace>::Frame; MAX_DEPTH]>, tn: &[u8], thread_id: u64, sample_timestamp: SystemTime) -> Self {
+  pub fn new(
+    frames: SmallVec<[<TraceImpl as Trace>::Frame; MAX_DEPTH]>,
+    tn: &[u8],
+    thread_id: u64,
+    sample_timestamp: Option<SystemTime>,
+  ) -> Self {
     let (thread_name, thread_name_length) = copy_thread_name(tn);
 
     Self {
@@ -288,7 +303,8 @@ pub struct Frames {
   pub frames:           Vec<Vec<Symbol>>,
   pub thread_name:      String,
   pub thread_id:        u64,
-  pub sample_timestamp: SystemTime,
+  /// Wall-clock time of the sample, absent when the profiler could not represent it.
+  pub sample_timestamp: Option<SystemTime>,
 }
 
 impl Frames {
@@ -341,13 +357,36 @@ mod tests {
   use std::hash::Hasher;
   use std::path::PathBuf;
 
-  use strict_test_support::TestFailure;
-  use strict_test_support::ensure;
-  use strict_test_support::ensure_contains;
+  use strict_test_support::ComparisonFailure;
+  use strict_test_support::PredicateFailure;
   use strict_test_support::ensure_eq;
-  use strict_test_support::ensure_ok;
+  #[cfg(any(pprof_framehop_backend, pprof_frame_pointer_backend))]
+  use strict_test_support::ensure_ne;
+  use strict_test_support::ensure_that;
 
   use super::*;
+
+  /// Two symbols with one raw name and a third with another, then the hashes of the first two.
+  type SymbolIdentities = ([Symbol; 3], [u64; 2]);
+  /// Two rendered texts that were expected to be equal.
+  type TextMismatch = ComparisonFailure<String, String>;
+  /// Two unresolved stacks that violated the expected equality relation.
+  type StackMismatch = ComparisonFailure<UnresolvedFrames, UnresolvedFrames>;
+  /// Frame count, thread-name length, thread id and sample time of a placeholder entry.
+  type PlaceholderFields = (usize, usize, u64, Option<SystemTime>);
+  /// Thread-name length, copied thread-name bytes, thread id and sample time of a stored sample.
+  type StoredIdentity = (usize, Option<Vec<u8>>, u64, Option<SystemTime>);
+  /// Symbol-frame count, decoded thread name, thread id and sample time of resolved frames.
+  type ResolvedMetadata = (usize, String, u64, Option<SystemTime>);
+  /// Raw name, display name, system name, filename and line of a symbol without debug metadata,
+  /// followed by the filename and line of a symbol that has them.
+  type SymbolFallbacks = (Vec<u8>, String, String, String, u32, String, u32);
+  /// Display name, line and filename of each collected symbol.
+  type CollectedSymbols = Vec<(String, u32, String)>;
+  /// Instruction pointer the resolver received and the display name of each collected symbol.
+  type ResolverObservation = (Option<usize>, Vec<String>);
+  /// Raw name, address, line and filename copied into a symbol.
+  type SymbolFields = (Option<Vec<u8>>, Option<*mut c_void>, Option<u32>, Option<PathBuf>);
 
   fn plain_symbol(name: Option<&[u8]>) -> Symbol {
     Symbol {
@@ -358,118 +397,130 @@ mod tests {
     }
   }
 
+  /// Display names of every symbol in every resolved frame, in stack order.
+  fn symbol_names(symbol_frames: &[Vec<Symbol>]) -> Vec<Vec<String>> {
+    symbol_frames
+      .iter()
+      .map(|symbols| symbols.iter().map(Symbol::name).collect())
+      .collect()
+  }
+
   #[test]
-  fn unresolved_frames_default_starts_empty_with_current_timestamp() -> std::result::Result<(), TestFailure> {
-    let before = current_system_time();
+  fn unresolved_frames_default_starts_empty_without_a_timestamp()
+  -> std::result::Result<(), ComparisonFailure<PlaceholderFields, PlaceholderFields>> {
     let frames = UnresolvedFrames::default();
-    let after = current_system_time();
 
-    ensure(frames.frames.is_empty(), "default unresolved frames should not contain frames")?;
     ensure_eq(
-      &frames.thread_name_length,
-      &0,
-      "default unresolved frames should have an empty thread name",
-    )?;
-    ensure_eq(&frames.thread_id, &0, "default unresolved frames should use thread id zero")?;
-    ensure_ok(
-      frames.sample_timestamp.duration_since(before),
-      "default unresolved frame timestamp should not be earlier than construction start",
-    )?;
-    ensure_ok(
-      after.duration_since(frames.sample_timestamp),
-      "default unresolved frame timestamp should not be later than construction end",
-    )?;
-    Ok(())
-  }
-
-  #[test]
-  fn unresolved_frames_new_stores_thread_identity_and_timestamp() -> std::result::Result<(), TestFailure> {
-    let timestamp = SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(7);
-    let frames = UnresolvedFrames::new(SmallVec::new(), b"sample-thread", 42, timestamp);
-
-    ensure_eq(&frames.thread_name_length, &13, "thread name length should be stored")?;
-    ensure(
-      frames.thread_name[..frames.thread_name_length] == b"sample-thread"[..],
-      "thread name should be copied",
-    )?;
-    ensure_eq(&frames.thread_id, &42, "thread id should be stored")?;
-    ensure(frames.sample_timestamp == timestamp, "sample timestamp should be stored")
-  }
-
-  #[test]
-  fn unresolved_frames_new_preserves_empty_and_exact_width_thread_names() -> std::result::Result<(), TestFailure> {
-    let empty = Frames::from(UnresolvedFrames::new(SmallVec::new(), b"", 1, SystemTime::UNIX_EPOCH));
-    let exact_thread_name = [b'a'; MAX_THREAD_NAME];
-    let exact = Frames::from(UnresolvedFrames::new(
-      SmallVec::new(),
-      &exact_thread_name,
-      2,
-      SystemTime::UNIX_EPOCH,
-    ));
-
-    ensure_eq(&empty.thread_name, &String::new(), "empty thread names should stay empty")?;
-    ensure_eq(
-      &empty.thread_name_or_id(),
-      &"1".to_owned(),
-      "unnamed frames should expose the thread id as identity",
-    )?;
-    ensure_eq(
-      &exact.thread_name,
-      &"a".repeat(MAX_THREAD_NAME),
-      "exact-width thread names should be preserved without truncation",
+      (
+        frames.frames.len(),
+        frames.thread_name_length,
+        frames.thread_id,
+        frames.sample_timestamp,
+      ),
+      (0, 0, 0, None),
+      "default unresolved frames should hold no frames, an empty thread name, thread id zero and no sample time",
     )
+    .map(drop)
   }
 
   #[test]
-  fn unresolved_frames_new_truncates_long_thread_names() -> std::result::Result<(), TestFailure> {
-    let frames = UnresolvedFrames::new(SmallVec::new(), b"worker-name-that-is-too-long", 42, SystemTime::UNIX_EPOCH);
+  fn unresolved_frames_new_stores_thread_identity_and_timestamp()
+  -> std::result::Result<(), ComparisonFailure<StoredIdentity, StoredIdentity>> {
+    let timestamp = SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(7);
+    let frames = UnresolvedFrames::new(SmallVec::new(), b"sample-thread", 42, Some(timestamp));
+
+    ensure_eq(
+      (
+        frames.thread_name_length,
+        frames.thread_name.get(..frames.thread_name_length).map(<[u8]>::to_vec),
+        frames.thread_id,
+        frames.sample_timestamp,
+      ),
+      (13, Some(b"sample-thread".to_vec()), 42, Some(timestamp)),
+      "thread name length, copied thread name, thread id and sample timestamp should be stored",
+    )
+    .map(drop)
+  }
+
+  #[test]
+  fn unresolved_frames_new_preserves_empty_and_exact_width_thread_names()
+  -> std::result::Result<(), ComparisonFailure<[String; 3], [String; 3]>> {
+    let empty = Frames::from(UnresolvedFrames::new(SmallVec::new(), b"", 1, None));
+    let exact_thread_name = [b'a'; MAX_THREAD_NAME];
+    let exact = Frames::from(UnresolvedFrames::new(SmallVec::new(), &exact_thread_name, 2, None));
+
+    ensure_eq(
+      [empty.thread_name_or_id(), empty.thread_name, exact.thread_name],
+      ["1".to_owned(), String::new(), "a".repeat(MAX_THREAD_NAME)],
+      "an empty thread name should expose the thread id as identity and stay empty, and an exact-width name should be preserved without \
+       truncation",
+    )
+    .map(drop)
+  }
+
+  #[test]
+  fn unresolved_frames_new_truncates_long_thread_names() -> std::result::Result<(), TextMismatch> {
+    let frames = UnresolvedFrames::new(SmallVec::new(), b"worker-name-that-is-too-long", 42, None);
     let resolved = Frames::from(frames);
 
     ensure_eq(
-      &resolved.thread_name,
-      &"worker-name-that".to_owned(),
+      resolved.thread_name,
+      "worker-name-that".to_owned(),
       "long thread names should be truncated to the fixed profiler buffer",
     )
+    .map(drop)
   }
 
   #[test]
-  fn unresolved_frames_decode_thread_names_lossily() -> std::result::Result<(), TestFailure> {
-    let frames = UnresolvedFrames::new(SmallVec::new(), b"worker-\xff", 42, SystemTime::UNIX_EPOCH);
+  fn unresolved_frames_decode_thread_names_lossily() -> std::result::Result<(), TextMismatch> {
+    let frames = UnresolvedFrames::new(SmallVec::new(), b"worker-\xff", 42, None);
     let resolved = Frames::from(frames);
 
     ensure_eq(
-      &resolved.thread_name,
-      &"worker-\u{fffd}".to_owned(),
+      resolved.thread_name,
+      "worker-\u{fffd}".to_owned(),
       "non-utf8 thread names should decode lossily instead of failing report construction",
     )
+    .map(drop)
   }
 
   #[test]
-  fn unresolved_frames_equality_uses_thread_id_not_thread_name() -> std::result::Result<(), TestFailure> {
-    let renamed_thread = UnresolvedFrames::new(SmallVec::new(), b"worker-renamed", 1, SystemTime::UNIX_EPOCH);
-    let same_thread = UnresolvedFrames::new(SmallVec::new(), b"worker-original", 1, SystemTime::UNIX_EPOCH);
-    let different_thread = UnresolvedFrames::new(SmallVec::new(), b"worker-renamed", 2, SystemTime::UNIX_EPOCH);
+  fn unresolved_frames_equality_uses_thread_id_not_thread_name() -> std::result::Result<(), PredicateFailure<[UnresolvedFrames; 3]>> {
+    let renamed_thread = UnresolvedFrames::new(SmallVec::new(), b"worker-renamed", 1, None);
+    let same_thread = UnresolvedFrames::new(SmallVec::new(), b"worker-original", 1, None);
+    let different_thread = UnresolvedFrames::new(SmallVec::new(), b"worker-renamed", 2, None);
 
-    ensure(
-      renamed_thread == same_thread,
-      "unresolved frame identity should use thread id rather than mutable thread names",
-    )?;
-    ensure(
-      renamed_thread != different_thread,
-      "unresolved frame equality should keep samples from different threads distinct",
+    ensure_that(
+      [renamed_thread, same_thread, different_thread],
+      "unresolved frame identity should use thread id rather than mutable thread names, and keep samples from different threads distinct",
+      |stacks| matches!(*stacks, [ref renamed, ref same, ref different] if renamed == same && renamed != different),
     )
+    .map(drop)
+  }
+
+  #[test]
+  fn unresolved_frames_equality_ignores_the_sample_timestamp() -> std::result::Result<(), StackMismatch> {
+    let untimed = UnresolvedFrames::new(SmallVec::new(), b"worker", 1, None);
+    let timed = UnresolvedFrames::new(SmallVec::new(), b"worker", 1, Some(SystemTime::UNIX_EPOCH));
+
+    ensure_eq(
+      untimed,
+      timed,
+      "samples of one stack should aggregate whether or not their sample time was representable",
+    )
+    .map(drop)
   }
 
   #[cfg(any(pprof_framehop_backend, pprof_frame_pointer_backend))]
   #[test]
-  fn unresolved_frames_equality_distinguishes_frame_addresses_for_same_thread() -> std::result::Result<(), TestFailure> {
+  fn unresolved_frames_equality_distinguishes_frame_addresses_for_same_thread() -> std::result::Result<(), StackMismatch> {
     let first_stack = UnresolvedFrames::new(
       SmallVec::from_vec(vec![crate::backtrace::BacktraceFrame {
         ip: 0x1000
       }]),
       b"worker",
       1,
-      SystemTime::UNIX_EPOCH,
+      None,
     );
     let different_stack = UnresolvedFrames::new(
       SmallVec::from_vec(vec![crate::backtrace::BacktraceFrame {
@@ -477,38 +528,40 @@ mod tests {
       }]),
       b"worker",
       1,
-      SystemTime::UNIX_EPOCH,
+      None,
     );
 
-    ensure(
-      first_stack != different_stack,
+    ensure_ne(
+      first_stack,
+      different_stack,
       "unresolved frame equality should distinguish different sampled instruction addresses in the same thread",
     )
+    .map(drop)
   }
 
   #[test]
-  fn unresolved_frames_identity_uses_frame_symbol_addresses_and_frame_count() -> std::result::Result<(), TestFailure> {
+  fn unresolved_frames_identity_uses_frame_symbol_addresses_and_frame_count()
+  -> std::result::Result<(), ComparisonFailure<[bool; 3], [bool; 3]>> {
     let first_frame = test_frame(0x1000, vec![test_symbol(b"first")]);
     let same_symbol_address = test_frame(0x1000, vec![test_symbol(b"renamed")]);
     let different_symbol_address = test_frame(0x2000, vec![test_symbol(b"first")]);
-
-    ensure(
-      frame_identities_match(std::slice::from_ref(&first_frame), std::slice::from_ref(&same_symbol_address)),
-      "frame identity should use symbol addresses rather than debug names",
-    )?;
-    ensure(
-      !frame_identities_match(std::slice::from_ref(&first_frame), std::slice::from_ref(&different_symbol_address)),
-      "frame identity should distinguish different symbol addresses",
-    )?;
+    let matches_renamed = frame_identities_match(std::slice::from_ref(&first_frame), std::slice::from_ref(&same_symbol_address));
+    let matches_other_address = frame_identities_match(std::slice::from_ref(&first_frame), std::slice::from_ref(&different_symbol_address));
     let longer_stack = [same_symbol_address, test_frame(0x1000, vec![test_symbol(b"also-renamed")])];
-    ensure(
-      !frame_identities_match(std::slice::from_ref(&first_frame), &longer_stack),
-      "frame identity should distinguish different stack depths",
+    let matches_longer_stack = frame_identities_match(std::slice::from_ref(&first_frame), &longer_stack);
+
+    ensure_eq(
+      [matches_renamed, matches_other_address, matches_longer_stack],
+      [true, false, false],
+      "frame identity should use symbol addresses rather than debug names, and distinguish both different symbol addresses and different \
+       stack depths",
     )
+    .map(drop)
   }
 
   #[test]
-  fn unresolved_frames_identity_falls_back_to_instruction_pointer_when_symbol_address_is_null() -> std::result::Result<(), TestFailure> {
+  fn unresolved_frames_identity_falls_back_to_instruction_pointer_when_symbol_address_is_null()
+  -> std::result::Result<(), ComparisonFailure<[bool; 2], [bool; 2]>> {
     let first_frame = NullSymbolAddressFrame {
       ip: 0x1000
     };
@@ -519,21 +572,22 @@ mod tests {
       ip: 0x2000
     };
 
-    ensure(
-      frame_identities_match(std::slice::from_ref(&first_frame), std::slice::from_ref(&same_instruction_pointer)),
-      "null symbol addresses should fall back to matching instruction pointers",
-    )?;
-    ensure(
-      !frame_identities_match(
-        std::slice::from_ref(&first_frame),
-        std::slice::from_ref(&different_instruction_pointer),
-      ),
-      "null symbol addresses should not collapse distinct instruction pointers",
+    ensure_eq(
+      [
+        frame_identities_match(std::slice::from_ref(&first_frame), std::slice::from_ref(&same_instruction_pointer)),
+        frame_identities_match(
+          std::slice::from_ref(&first_frame),
+          std::slice::from_ref(&different_instruction_pointer),
+        ),
+      ],
+      [true, false],
+      "null symbol addresses should fall back to matching instruction pointers without collapsing distinct ones",
     )
+    .map(drop)
   }
 
   #[test]
-  fn unresolved_frames_hash_matches_frame_identity() -> std::result::Result<(), TestFailure> {
+  fn unresolved_frames_hash_matches_frame_identity() -> std::result::Result<(), ComparisonFailure<(bool, u64), (bool, u64)>> {
     let first = [test_frame(0x1000, vec![test_symbol(b"first")])];
     let equivalent = [test_frame(0x1000, vec![test_symbol(b"renamed")])];
     let mut first_hash = DefaultHasher::new();
@@ -542,30 +596,31 @@ mod tests {
     hash_frame_identities(&first, &mut first_hash);
     hash_frame_identities(&equivalent, &mut equivalent_hash);
 
-    ensure(
-      frame_identities_match(&first, &equivalent),
-      "test setup should construct equal frame identities",
-    )?;
     ensure_eq(
-      &first_hash.finish(),
-      &equivalent_hash.finish(),
-      "equal unresolved frame identities should hash equally",
+      (frame_identities_match(&first, &equivalent), first_hash.finish()),
+      (true, equivalent_hash.finish()),
+      "frames with equal identities should hash equally",
     )
+    .map(drop)
   }
 
   #[test]
-  fn frames_from_empty_unresolved_frames_preserves_thread_metadata() -> std::result::Result<(), TestFailure> {
+  fn frames_from_empty_unresolved_frames_preserves_thread_metadata()
+  -> std::result::Result<(), ComparisonFailure<ResolvedMetadata, ResolvedMetadata>> {
     let timestamp = SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(9);
-    let frames = Frames::from(UnresolvedFrames::new(SmallVec::new(), b"worker", 11, timestamp));
+    let frames = Frames::from(UnresolvedFrames::new(SmallVec::new(), b"worker", 11, Some(timestamp)));
 
-    ensure(frames.frames.is_empty(), "empty unresolved frames should produce no symbol frames")?;
-    ensure_eq(&frames.thread_name, &"worker".to_owned(), "thread name should be decoded")?;
-    ensure_eq(&frames.thread_id, &11, "thread id should be preserved")?;
-    ensure(frames.sample_timestamp == timestamp, "sample timestamp should be preserved")
+    ensure_eq(
+      (frames.frames.len(), frames.thread_name, frames.thread_id, frames.sample_timestamp),
+      (0, "worker".to_owned(), 11, Some(timestamp)),
+      "empty unresolved frames should produce no symbol frames and preserve the decoded thread name, thread id and sample timestamp",
+    )
+    .map(drop)
   }
 
   #[test]
-  fn symbol_fallbacks_are_stable_for_unknown_debug_metadata() -> std::result::Result<(), TestFailure> {
+  fn symbol_fallbacks_are_stable_for_unknown_debug_metadata() -> std::result::Result<(), ComparisonFailure<SymbolFallbacks, SymbolFallbacks>>
+  {
     let unknown = plain_symbol(None);
     let with_file = Symbol {
       filename: Some("src/lib.rs".into()),
@@ -573,17 +628,32 @@ mod tests {
       ..plain_symbol(Some(b"sampled_function"))
     };
 
-    ensure(unknown.raw_name() == b"Unknown", "missing symbol name should use Unknown")?;
-    ensure_eq(&unknown.name(), &"Unknown".to_owned(), "missing name should display as Unknown")?;
-    ensure_eq(&unknown.sys_name().as_ref(), &"Unknown", "missing system name should use Unknown")?;
-    ensure_eq(&unknown.filename().as_ref(), &"Unknown", "missing filename should use Unknown")?;
-    ensure_eq(&unknown.lineno(), &0, "missing line number should use zero")?;
-    ensure_eq(&with_file.filename().as_ref(), &"src/lib.rs", "filename should be stringified")?;
-    ensure_eq(&with_file.lineno(), &42, "line number should be returned")
+    ensure_eq(
+      (
+        unknown.raw_name().to_vec(),
+        unknown.name(),
+        unknown.sys_name().into_owned(),
+        unknown.filename().into_owned(),
+        unknown.lineno(),
+        with_file.filename().into_owned(),
+        with_file.lineno(),
+      ),
+      (
+        b"Unknown".to_vec(),
+        "Unknown".to_owned(),
+        "Unknown".to_owned(),
+        "Unknown".to_owned(),
+        0,
+        "src/lib.rs".to_owned(),
+        42,
+      ),
+      "missing symbol metadata should fall back to Unknown and line zero, and present metadata should be returned",
+    )
+    .map(drop)
   }
 
   #[test]
-  fn symbols_compare_and_hash_by_raw_name() -> std::result::Result<(), TestFailure> {
+  fn symbols_compare_and_hash_by_raw_name() -> std::result::Result<(), PredicateFailure<SymbolIdentities>> {
     let first = plain_symbol(Some(b"same"));
     let second = plain_symbol(Some(b"same"));
     let different = plain_symbol(Some(b"different"));
@@ -593,46 +663,50 @@ mod tests {
     first.hash(&mut first_hash);
     second.hash(&mut second_hash);
 
-    ensure(first == second, "symbols with same raw name should compare equal")?;
-    ensure(first != different, "symbols with different raw names should not compare equal")?;
-    ensure_eq(&first_hash.finish(), &second_hash.finish(), "equal symbols should hash equally")
+    ensure_that(
+      ([first, second, different], [first_hash.finish(), second_hash.finish()]),
+      "symbols with the same raw name should compare and hash equally, and symbols with different raw names should not compare equal",
+      |identities| {
+        matches!(identities.0, [ref first_symbol, ref second_symbol, ref different_symbol] if first_symbol == second_symbol && first_symbol != different_symbol)
+          && matches!(identities.1, [first_digest, second_digest] if first_digest == second_digest)
+      },
+    )
+    .map(drop)
   }
 
   #[test]
-  fn frames_thread_identity_and_debug_output_use_name_or_id() -> std::result::Result<(), TestFailure> {
+  fn frames_thread_identity_and_debug_output_use_name_or_id() -> std::result::Result<(), PredicateFailure<[String; 4]>> {
     let named = Frames {
       frames:           vec![vec![plain_symbol(Some(b"sampled_function"))]],
       thread_name:      "worker-thread".to_owned(),
       thread_id:        7,
-      sample_timestamp: SystemTime::UNIX_EPOCH,
+      sample_timestamp: None,
     };
     let unnamed = Frames {
       frames:           Vec::new(),
       thread_name:      String::new(),
       thread_id:        8,
-      sample_timestamp: SystemTime::UNIX_EPOCH,
+      sample_timestamp: None,
     };
 
-    ensure_eq(
-      &named.thread_name_or_id(),
-      &"worker-thread".to_owned(),
-      "thread name should be preferred",
-    )?;
-    ensure_eq(
-      &unnamed.thread_name_or_id(),
-      &"8".to_owned(),
-      "thread id should be used when name is empty",
-    )?;
-    ensure_contains(
-      &format!("{named:?}"),
-      "FRAME: sampled_function -> ",
-      "debug output should include symbol frames",
-    )?;
-    ensure_contains(
-      &format!("{unnamed:?}"),
-      "ThreadId(8)",
-      "debug output should include unnamed thread id",
+    ensure_that(
+      [
+        named.thread_name_or_id(),
+        unnamed.thread_name_or_id(),
+        format!("{named:?}"),
+        format!("{unnamed:?}"),
+      ],
+      "thread identity should prefer the thread name and fall back to the thread id, and debug output should include symbol frames and an \
+       unnamed thread's id",
+      |rendered| {
+        matches!(*rendered, [ref named_identity, ref unnamed_identity, ref named_debug, ref unnamed_debug]
+          if named_identity == "worker-thread"
+            && unnamed_identity == "8"
+            && named_debug.contains("FRAME: sampled_function -> ")
+            && unnamed_debug.contains("ThreadId(8)"))
+      },
     )
+    .map(drop)
   }
 
   #[derive(Clone)]
@@ -721,7 +795,8 @@ mod tests {
   }
 
   #[test]
-  fn collect_symbols_uses_frame_symbols_when_perfmap_misses() -> std::result::Result<(), TestFailure> {
+  fn collect_symbols_uses_frame_symbols_when_perfmap_misses()
+  -> std::result::Result<(), ComparisonFailure<CollectedSymbols, CollectedSymbols>> {
     let frame = test_frame(0xdead_beef, vec![TestBacktraceSymbol {
       name:     Some(b"collected_symbol".to_vec()),
       addr:     Some(0x10usize as *mut c_void),
@@ -731,22 +806,20 @@ mod tests {
 
     let symbols = collect_symbols_for_frame(&frame);
 
-    ensure_eq(&symbols.len(), &1, "one frame symbol should be collected")?;
     ensure_eq(
-      &symbols[0].name(),
-      &"collected_symbol".to_owned(),
-      "symbol name should be collected",
-    )?;
-    ensure_eq(&symbols[0].lineno(), &99, "symbol line should be collected")?;
-    ensure_eq(
-      &symbols[0].filename().as_ref(),
-      &"src/frames.rs",
-      "symbol filename should be collected",
+      symbols
+        .iter()
+        .map(|symbol| (symbol.name(), symbol.lineno(), symbol.filename().into_owned()))
+        .collect::<CollectedSymbols>(),
+      vec![("collected_symbol".to_owned(), 99, "src/frames.rs".to_owned())],
+      "exactly the frame's one symbol should be collected with its name, line and filename",
     )
+    .map(drop)
   }
 
   #[test]
-  fn collect_symbols_prefers_perfmap_symbol_when_resolver_hits() -> std::result::Result<(), TestFailure> {
+  fn collect_symbols_prefers_perfmap_symbol_when_resolver_hits()
+  -> std::result::Result<(), ComparisonFailure<ResolverObservation, ResolverObservation>> {
     let frame = test_frame(0xdead_beef, vec![test_symbol(b"frame_symbol")]);
     let mut resolver_ip = None;
 
@@ -760,30 +833,29 @@ mod tests {
       })
     });
 
-    ensure(
-      resolver_ip == Some(0xdead_beef),
-      "perf-map resolver should receive frame instruction pointer",
-    )?;
-    ensure_eq(&symbols.len(), &1, "perf-map hit should produce one symbol")?;
     ensure_eq(
-      &symbols[0].name(),
-      &"perfmap_symbol".to_owned(),
-      "perf-map symbol should take precedence over frame debug symbols",
+      (resolver_ip, symbols.iter().map(Symbol::name).collect::<Vec<_>>()),
+      (Some(0xdead_beef), vec!["perfmap_symbol".to_owned()]),
+      "the resolver should receive the frame instruction pointer and its one symbol should replace the frame's debug symbols",
     )
+    .map(drop)
   }
 
   #[test]
-  fn collect_symbols_returns_empty_when_frame_has_no_symbols() -> std::result::Result<(), TestFailure> {
+  fn collect_symbols_returns_empty_when_frame_has_no_symbols() -> std::result::Result<(), ComparisonFailure<Vec<Symbol>, Vec<Symbol>>> {
     let frame = test_frame(0xbeef_dead, Vec::new());
 
-    ensure(
-      collect_symbols_for_frame(&frame).is_empty(),
+    ensure_eq(
+      collect_symbols_for_frame(&frame),
+      Vec::new(),
       "frame with no resolved symbols should produce no symbols",
     )
+    .map(drop)
   }
 
   #[test]
-  fn frames_from_trace_frames_filters_signal_handler_and_following_frame() -> std::result::Result<(), TestFailure> {
+  fn frames_from_trace_frames_filters_signal_handler_and_following_frame()
+  -> std::result::Result<(), ComparisonFailure<Vec<Vec<String>>, Vec<Vec<String>>>> {
     let trace_frames = [
       test_frame(1, vec![test_symbol(b"perf_signal_handler")]),
       test_frame(2, vec![test_symbol(b"skipped_after_signal")]),
@@ -792,30 +864,31 @@ mod tests {
 
     let symbol_frames = resolved_symbol_frames_from_trace_frames(trace_frames.iter());
 
-    ensure_eq(&symbol_frames.len(), &1, "signal handler and following frame should be skipped")?;
     ensure_eq(
-      &symbol_frames[0][0].name(),
-      &"kept_sample".to_owned(),
-      "frame after the skipped signal pair should be preserved",
+      symbol_names(&symbol_frames),
+      vec![vec!["kept_sample".to_owned()]],
+      "the signal handler and its following frame should be skipped and the frame after them preserved",
     )
+    .map(drop)
   }
 
   #[test]
-  fn frames_from_trace_frames_discards_frames_without_symbols() -> std::result::Result<(), TestFailure> {
+  fn frames_from_trace_frames_discards_frames_without_symbols()
+  -> std::result::Result<(), ComparisonFailure<Vec<Vec<String>>, Vec<Vec<String>>>> {
     let trace_frames = [test_frame(1, Vec::new()), test_frame(2, vec![test_symbol(b"resolved_symbol")])];
 
     let symbol_frames = resolved_symbol_frames_from_trace_frames(trace_frames.iter());
 
-    ensure_eq(&symbol_frames.len(), &1, "frames without symbols should be omitted")?;
     ensure_eq(
-      &symbol_frames[0][0].name(),
-      &"resolved_symbol".to_owned(),
-      "resolved frames should remain after empty frames are omitted",
+      symbol_names(&symbol_frames),
+      vec![vec!["resolved_symbol".to_owned()]],
+      "frames without symbols should be omitted and resolved frames should remain",
     )
+    .map(drop)
   }
 
   #[test]
-  fn symbol_from_backtrace_symbol_copies_all_metadata() -> std::result::Result<(), TestFailure> {
+  fn symbol_from_backtrace_symbol_copies_all_metadata() -> std::result::Result<(), ComparisonFailure<SymbolFields, SymbolFields>> {
     let mut address_anchor = 0u8;
     let symbol_address = std::ptr::addr_of_mut!(address_anchor).cast::<c_void>();
     let backtrace_symbol = TestBacktraceSymbol {
@@ -827,55 +900,52 @@ mod tests {
 
     let symbol = Symbol::from(&backtrace_symbol);
 
-    ensure(
-      symbol.name == Some(b"sampled_symbol".to_vec()),
-      "symbol conversion should copy raw name bytes",
-    )?;
-    ensure(symbol.addr == Some(symbol_address), "symbol conversion should copy addresses")?;
-    ensure(symbol.lineno == Some(42), "symbol conversion should copy line numbers")?;
-    ensure(
-      symbol.filename == Some(PathBuf::from("src/lib.rs")),
-      "symbol conversion should copy filenames",
+    ensure_eq(
+      (symbol.name, symbol.addr, symbol.lineno, symbol.filename),
+      (
+        Some(b"sampled_symbol".to_vec()),
+        Some(symbol_address),
+        Some(42),
+        Some(PathBuf::from("src/lib.rs")),
+      ),
+      "symbol conversion should copy raw name bytes, addresses, line numbers and filenames",
     )
+    .map(drop)
   }
 
   #[test]
-  fn symbol_display_renders_demangled_name() -> std::result::Result<(), TestFailure> {
+  fn symbol_display_renders_demangled_name() -> std::result::Result<(), TextMismatch> {
     let symbol = plain_symbol(Some(b"_ZN3foo3barE"));
 
     ensure_eq(
-      &format!("{symbol}"),
-      &"foo::bar".to_owned(),
+      format!("{symbol}"),
+      "foo::bar".to_owned(),
       "symbol display should render the demangled display name",
     )
+    .map(drop)
   }
 
   #[test]
-  fn signal_handler_symbols_are_detected_for_stack_filtering() -> std::result::Result<(), TestFailure> {
-    ensure(
-      symbols_include_signal_handler(&[plain_symbol(Some(b"perf_signal_handler"))]),
-      "linux signal handler symbol should be detected",
-    )?;
-    ensure(
-      symbols_include_signal_handler(&[plain_symbol(Some(b"_perf_signal_handler"))]),
-      "macos signal handler symbol should be detected",
-    )?;
-    ensure(
-      symbols_include_signal_handler(&[plain_symbol(Some(b"pprof::profiler::perf_signal_handler"))]),
-      "rust signal handler path should be detected",
-    )?;
-    ensure(
-      !symbols_include_signal_handler(&[plain_symbol(Some(b"sampled_function"))]),
-      "ordinary sampled symbols should not be treated as signal handler frames",
-    )?;
-    ensure(
-      !symbols_include_signal_handler(&[plain_symbol(Some(b"application::not_perf_signal_handler"))]),
-      "symbols that merely contain the handler name should not be filtered",
+  fn signal_handler_symbols_are_detected_for_stack_filtering() -> std::result::Result<(), ComparisonFailure<[bool; 5], [bool; 5]>> {
+    let names: [&[u8]; 5] = [
+      b"perf_signal_handler",
+      b"_perf_signal_handler",
+      b"pprof::profiler::perf_signal_handler",
+      b"sampled_function",
+      b"application::not_perf_signal_handler",
+    ];
+
+    ensure_eq(
+      names.map(|name| symbols_include_signal_handler(&[plain_symbol(Some(name))])),
+      [true, true, true, false, false],
+      "the linux, macos and rust-path signal handler symbols should be detected, while an ordinary sampled symbol and a symbol that \
+       merely contains the handler name should not be filtered",
     )
+    .map(drop)
   }
 
   #[test]
-  fn demangle_rust() -> std::result::Result<(), TestFailure> {
+  fn demangle_rust() -> std::result::Result<(), TextMismatch> {
     let symbol = Symbol {
       name:     Some(b"_ZN3foo3barE".to_vec()),
       addr:     None,
@@ -883,12 +953,12 @@ mod tests {
       filename: None,
     };
 
-    ensure(symbol.name() == "foo::bar", "rust symbol should demangle")
+    ensure_eq(symbol.name(), "foo::bar".to_owned(), "rust symbol should demangle").map(drop)
   }
 
   #[cfg(feature = "cpp")]
   #[test]
-  fn demangle_cpp_when_cpp_feature_enabled() -> std::result::Result<(), TestFailure> {
+  fn demangle_cpp_when_cpp_feature_enabled() -> std::result::Result<(), TextMismatch> {
     let name = b"_ZNK3MapI10StringName3RefI8GDScriptE10ComparatorIS0_E16DefaultAllocatorE3hasERKS0_".to_vec();
 
     let symbol = Symbol {
@@ -898,15 +968,17 @@ mod tests {
       filename: None,
     };
 
-    ensure(
-      symbol.name() == "Map<StringName, Ref<GDScript>, Comparator<StringName>, DefaultAllocator>::has(StringName const&) const",
+    ensure_eq(
+      symbol.name(),
+      "Map<StringName, Ref<GDScript>, Comparator<StringName>, DefaultAllocator>::has(StringName const&) const".to_owned(),
       "cpp symbol should demangle when cpp feature is enabled",
     )
+    .map(drop)
   }
 
   #[cfg(not(feature = "cpp"))]
   #[test]
-  fn keeps_cpp_symbol_mangled_without_cpp_feature() -> std::result::Result<(), TestFailure> {
+  fn keeps_cpp_symbol_mangled_without_cpp_feature() -> std::result::Result<(), TextMismatch> {
     let raw_name = "_ZNK3MapI10StringName3RefI8GDScriptE10ComparatorIS0_E16DefaultAllocatorE3hasERKS0_";
     let symbol = Symbol {
       name:     Some(raw_name.as_bytes().to_vec()),
@@ -915,6 +987,11 @@ mod tests {
       filename: None,
     };
 
-    ensure(symbol.name() == raw_name, "cpp symbol should stay mangled without cpp feature")
+    ensure_eq(
+      symbol.name(),
+      raw_name.to_owned(),
+      "cpp symbol should stay mangled without cpp feature",
+    )
+    .map(drop)
   }
 }

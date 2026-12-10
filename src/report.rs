@@ -187,11 +187,12 @@ mod tests {
   use std::collections::HashMap;
   use std::time::SystemTime;
 
-  use strict_test_support::TestFailure;
-  use strict_test_support::ensure;
+  use strict_test_support::ComparisonFailure;
+  use strict_test_support::ResultFailure;
+  use strict_test_support::SubstringFailure;
+  use strict_test_support::ensure_contains;
   use strict_test_support::ensure_eq;
   use strict_test_support::ensure_ok;
-  use strict_test_support::ensure_some;
 
   use super::ReportBuilder;
   use crate::Error;
@@ -199,11 +200,37 @@ mod tests {
   use crate::profiler::Profiler;
   use crate::timer::ReportTiming;
 
-  fn sample(thread_name: &[u8], thread_id: u64) -> UnresolvedFrames {
-    UnresolvedFrames::new(Default::default(), thread_name, thread_id, SystemTime::UNIX_EPOCH)
+  /// Native fixture and assertion failures of tests that build reports from a profiler fixture.
+  #[derive(Debug, thiserror::Error)]
+  enum TestError {
+    /// A profiler or report operation failed.
+    #[error(transparent)]
+    Profiler(#[from] ResultFailure<Error>),
+    /// Sample storage failed.
+    #[error(transparent)]
+    Storage(#[from] ResultFailure<std::io::Error>),
+    /// A report held different sample counts.
+    #[error(transparent)]
+    Counts(#[from] ComparisonFailure<Vec<isize>, Vec<isize>>),
+    /// The unresolved and resolved reports held a different number of samples.
+    #[error(transparent)]
+    Sizes(#[from] ComparisonFailure<(usize, usize), (usize, usize)>),
+    /// A resolved report held different thread names and counts.
+    #[error(transparent)]
+    Merged(#[from] ComparisonFailure<Vec<(String, isize)>, Vec<(String, isize)>>),
+    /// An empty report held samples or different timing.
+    #[error(transparent)]
+    Empty(#[from] ComparisonFailure<EmptyReport, EmptyReport>),
   }
 
-  fn profiler_with_samples(samples: Vec<(UnresolvedFrames, isize)>) -> std::result::Result<Profiler, TestFailure> {
+  /// Unresolved and resolved sample counts, then the resolved frequency and unresolved duration.
+  type EmptyReport = (usize, usize, i32, std::time::Duration);
+
+  fn sample(thread_name: &[u8], thread_id: u64) -> UnresolvedFrames {
+    UnresolvedFrames::new(Default::default(), thread_name, thread_id, None)
+  }
+
+  fn profiler_with_samples(samples: Vec<(UnresolvedFrames, isize)>) -> std::result::Result<Profiler, TestError> {
     let mut profiler = ensure_ok(Profiler::new(), "profiler should initialize")?;
     for (sample, count) in samples {
       ensure_ok(profiler.data.add(sample, count), "sample should be added to profiler data")?;
@@ -212,22 +239,27 @@ mod tests {
   }
 
   #[test]
-  fn report_builder_maps_profiler_initialization_errors() -> std::result::Result<(), TestFailure> {
+  fn report_builder_maps_profiler_initialization_errors()
+  -> std::result::Result<(), ComparisonFailure<[Option<String>; 2], [Option<String>; 2]>> {
     let profiler = spin::RwLock::new(Err(Error::ProfilerInitialization));
     let builder = ReportBuilder::new(&profiler, ReportTiming::default());
 
-    ensure(
-      builder.build_unresolved().err().map(|err| err.to_string()) == Some("profiler failed to initialize".to_owned()),
-      "unresolved report should surface profiler initialization errors",
-    )?;
-    ensure(
-      builder.build().err().map(|err| err.to_string()) == Some("profiler failed to initialize".to_owned()),
-      "resolved report should surface profiler initialization errors",
+    ensure_eq(
+      [
+        builder.build_unresolved().err().map(|err| err.to_string()),
+        builder.build().err().map(|err| err.to_string()),
+      ],
+      [
+        Some("profiler failed to initialize".to_owned()),
+        Some("profiler failed to initialize".to_owned()),
+      ],
+      "unresolved and resolved reports should both surface profiler initialization errors",
     )
+    .map(drop)
   }
 
   #[test]
-  fn report_builder_merges_duplicate_unresolved_samples() -> std::result::Result<(), TestFailure> {
+  fn report_builder_merges_duplicate_unresolved_samples() -> std::result::Result<(), TestError> {
     let repeated_sample = sample(b"worker", 7);
     let profiler = spin::RwLock::new(Ok(profiler_with_samples(vec![(repeated_sample.clone(), 2), (repeated_sample, 3)])?));
     let unresolved = ensure_ok(
@@ -235,13 +267,17 @@ mod tests {
       "unresolved report should build",
     )?;
 
-    ensure_eq(&unresolved.data.len(), &1, "duplicate unresolved samples should merge")?;
-    let (_sample, count) = ensure_some(unresolved.data.iter().next(), "merged unresolved report should contain one sample")?;
-    ensure_eq(count, &5, "merged unresolved sample should preserve total count")
+    ensure_eq(
+      unresolved.data.values().copied().collect::<Vec<_>>(),
+      vec![5],
+      "duplicate unresolved samples should merge into one sample that preserves the total count",
+    )
+    .map(drop)
+    .map_err(TestError::from)
   }
 
   #[test]
-  fn report_builder_ignores_non_positive_samples() -> std::result::Result<(), TestFailure> {
+  fn report_builder_ignores_non_positive_samples() -> std::result::Result<(), TestError> {
     let profiler = spin::RwLock::new(Ok(profiler_with_samples(vec![
       (sample(b"zero", 1), 0),
       (sample(b"negative", 2), -1),
@@ -255,12 +291,17 @@ mod tests {
       "resolved report should build",
     )?;
 
-    ensure(unresolved.data.is_empty(), "unresolved report should ignore non-positive samples")?;
-    ensure(resolved.data.is_empty(), "resolved report should ignore non-positive samples")
+    ensure_eq(
+      (unresolved.data.len(), resolved.data.len()),
+      (0, 0),
+      "unresolved and resolved reports should ignore non-positive samples",
+    )
+    .map(drop)
+    .map_err(TestError::from)
   }
 
   #[test]
-  fn report_builder_post_processor_can_normalize_and_merge_resolved_frames() -> std::result::Result<(), TestFailure> {
+  fn report_builder_post_processor_can_normalize_and_merge_resolved_frames() -> std::result::Result<(), TestError> {
     let profiler = spin::RwLock::new(Ok(profiler_with_samples(vec![
       (sample(b"worker-a", 1), 1),
       (sample(b"worker-b", 2), 2),
@@ -269,23 +310,26 @@ mod tests {
     builder.frames_post_processor(|frames| {
       frames.thread_name = "normalized-worker".to_owned();
       frames.thread_id = 0;
-      frames.sample_timestamp = SystemTime::UNIX_EPOCH;
+      frames.sample_timestamp = None;
     });
 
     let resolved = ensure_ok(builder.build(), "resolved report should build")?;
 
-    ensure_eq(&resolved.data.len(), &1, "post-processed resolved frame keys should merge")?;
-    let (frames, count) = ensure_some(resolved.data.iter().next(), "merged report should contain one sample")?;
-    ensure_eq(count, &3, "post-processed samples should preserve total count")?;
     ensure_eq(
-      &frames.thread_name,
-      &"normalized-worker".to_owned(),
-      "post processor should normalize thread name",
+      resolved
+        .data
+        .iter()
+        .map(|(frames, count)| (frames.thread_name.clone(), *count))
+        .collect::<Vec<_>>(),
+      vec![("normalized-worker".to_owned(), 3)],
+      "post-processed resolved frame keys should merge into one normalized sample that preserves the total count",
     )
+    .map(drop)
+    .map_err(TestError::from)
   }
 
   #[test]
-  fn report_builder_builds_empty_reports_with_timing() -> std::result::Result<(), TestFailure> {
+  fn report_builder_builds_empty_reports_with_timing() -> std::result::Result<(), TestError> {
     let profiler = spin::RwLock::new(Ok(ensure_ok(Profiler::new(), "profiler should initialize")?));
     let timing = ReportTiming {
       frequency:  250,
@@ -297,29 +341,39 @@ mod tests {
     let unresolved = ensure_ok(builder.build_unresolved(), "empty unresolved report should build")?;
     let resolved = ensure_ok(builder.build(), "empty resolved report should build")?;
 
-    ensure(unresolved.data.is_empty(), "unresolved empty profiler should have no samples")?;
-    ensure(resolved.data.is_empty(), "resolved empty profiler should have no samples")?;
-    ensure_eq(&resolved.timing.frequency, &timing.frequency, "resolved timing should be cloned")?;
-    ensure(unresolved.timing.duration == timing.duration, "unresolved timing should be cloned")
+    ensure_eq(
+      (
+        unresolved.data.len(),
+        resolved.data.len(),
+        resolved.timing.frequency,
+        unresolved.timing.duration,
+      ),
+      (0, 0, timing.frequency, timing.duration),
+      "empty unresolved and resolved reports should have no samples and clone the builder's timing",
+    )
+    .map(drop)
+    .map_err(TestError::from)
   }
 
   #[test]
-  fn report_debug_renders_sample_counts() -> std::result::Result<(), TestFailure> {
+  fn report_debug_renders_sample_counts() -> std::result::Result<(), SubstringFailure<String, &'static str>> {
     let frames = crate::frames::Frames {
       frames:           Vec::new(),
       thread_name:      "debug-thread".to_owned(),
       thread_id:        9,
-      sample_timestamp: SystemTime::UNIX_EPOCH,
+      sample_timestamp: None,
     };
     let report = super::Report {
       data:   HashMap::from([(frames, 4)]),
       timing: ReportTiming::default(),
     };
 
-    ensure(
-      format!("{report:?}").contains("debug-thread 4"),
+    ensure_contains(
+      format!("{report:?}"),
+      "debug-thread 4",
       "debug report should include frame identity and count",
     )
+    .map(drop)
   }
 }
 
@@ -618,14 +672,52 @@ mod protobuf {
   mod tests {
     use std::time::Duration;
 
-    use strict_test_support::TestFailure;
-    use strict_test_support::ensure;
+    use strict_test_support::ComparisonFailure;
+    use strict_test_support::OptionFailure;
+    use strict_test_support::ResultFailure;
     use strict_test_support::ensure_eq;
     use strict_test_support::ensure_ok;
     use strict_test_support::ensure_some;
 
     use super::*;
     use crate::frames::Symbol;
+
+    /// Native fixture and assertion failures of tests that decode an encoded profile.
+    #[derive(Debug, thiserror::Error)]
+    enum TestError {
+      /// The report could not be encoded.
+      #[error(transparent)]
+      Report(#[from] ResultFailure<Error>),
+      /// A string-table index did not fit `usize`.
+      #[error(transparent)]
+      Index(#[from] ResultFailure<std::num::TryFromIntError>),
+      /// A string-table entry was absent or not valid UTF-8.
+      #[error(transparent)]
+      Entry(#[from] OptionFailure<String>),
+      /// An empty profile carried different metadata.
+      #[error(transparent)]
+      Metadata(#[from] ComparisonFailure<ProfileMetadata, ProfileMetadata>),
+      /// A profile encoded different samples, functions, locations or thread labels.
+      #[error(transparent)]
+      Encoded(#[from] ComparisonFailure<EncodedProfile, EncodedProfile>),
+      /// Samples carried different thread labels.
+      #[error(transparent)]
+      Labels(#[from] ComparisonFailure<Vec<String>, Vec<String>>),
+      /// Samples did not share one function and location.
+      #[error(transparent)]
+      Shared(#[from] ComparisonFailure<SharedLocations, SharedLocations>),
+      /// The profile start time was encoded differently.
+      #[error(transparent)]
+      StartNanos(#[from] ComparisonFailure<i64, i64>),
+    }
+
+    /// Sample count, first string-table entry, each value type with its unit, period and duration.
+    type ProfileMetadata = (usize, String, Vec<(String, String)>, i64, i64);
+    /// Values and location ids of each sample, name and filename of each function, line numbers of
+    /// each location, and the thread label of each sample.
+    type EncodedProfile = (Vec<(Vec<i64>, Vec<u64>)>, Vec<(String, String)>, Vec<Vec<i64>>, Vec<String>);
+    /// Function count, location count and the location ids of each sample.
+    type SharedLocations = (usize, usize, Vec<Vec<u64>>);
 
     struct ValueTypeData {
       ty:   i64,
@@ -668,7 +760,7 @@ mod protobuf {
     }
 
     #[cfg(all(feature = "prost-codec", not(feature = "protobuf-codec")))]
-    fn profile_data(profile: &protos::Profile) -> std::result::Result<ProfileData, TestFailure> {
+    fn profile_data(profile: &protos::Profile) -> std::result::Result<ProfileData, TestError> {
       Ok(ProfileData {
         sample_type:    profile
           .sample_type
@@ -723,7 +815,7 @@ mod protobuf {
     }
 
     #[cfg(feature = "protobuf-codec")]
-    fn profile_data(profile: &protos::Profile) -> std::result::Result<ProfileData, TestFailure> {
+    fn profile_data(profile: &protos::Profile) -> std::result::Result<ProfileData, TestError> {
       Ok(ProfileData {
         sample_type:    profile
           .sample_type()
@@ -753,8 +845,8 @@ mod protobuf {
           .string_table()
           .iter()
           .map(|value| {
-            ensure_ok(
-              value.to_str().map(std::borrow::ToOwned::to_owned),
+            ensure_some(
+              value.to_str().ok().map(std::borrow::ToOwned::to_owned),
               "string table entry should be valid utf-8",
             )
           })
@@ -786,13 +878,65 @@ mod protobuf {
       })
     }
 
-    fn string_at(profile: &ProfileData, index: i64) -> std::result::Result<&str, TestFailure> {
+    fn string_at(profile: &ProfileData, index: i64) -> std::result::Result<String, TestError> {
       let index = ensure_ok(usize::try_from(index), "string table index should fit usize")?;
-      let value = ensure_some(
-        profile.string_table.get(index),
+      ensure_some(
+        profile.string_table.get(index).cloned(),
         "string table index should reference an existing entry",
-      )?;
-      Ok(value.as_str())
+      )
+      .map_err(TestError::from)
+    }
+
+    /// Type and unit of every value type, resolved through the string table.
+    fn value_types(profile: &ProfileData) -> std::result::Result<Vec<(String, String)>, TestError> {
+      profile
+        .sample_type
+        .iter()
+        .map(|value_type| Ok((string_at(profile, value_type.ty)?, string_at(profile, value_type.unit)?)))
+        .collect()
+    }
+
+    /// Display name and filename of every function, resolved through the string table.
+    fn function_names(profile: &ProfileData) -> std::result::Result<Vec<(String, String)>, TestError> {
+      profile
+        .function
+        .iter()
+        .map(|function| Ok((string_at(profile, function.name)?, string_at(profile, function.filename)?)))
+        .collect()
+    }
+
+    /// Location ids of every sample, in sample order.
+    fn sample_locations(profile: &ProfileData) -> Vec<Vec<u64>> {
+      profile.sample.iter().map(|sample| sample.location_id.clone()).collect()
+    }
+
+    /// Thread label text of every sample, resolved through the string table.
+    fn thread_labels(profile: &ProfileData) -> std::result::Result<Vec<String>, TestError> {
+      let mut labels = Vec::new();
+      for label in profile.sample.iter().flat_map(|sample| sample.label.iter()) {
+        if string_at(profile, label.key)? == THREAD {
+          labels.push(string_at(profile, label.str_index)?);
+        }
+      }
+      Ok(labels)
+    }
+
+    /// Everything a profile encodes about its samples, functions, locations and thread labels.
+    fn encoded_profile(profile: &ProfileData) -> std::result::Result<EncodedProfile, TestError> {
+      Ok((
+        profile
+          .sample
+          .iter()
+          .map(|sample| (sample.value.clone(), sample.location_id.clone()))
+          .collect(),
+        function_names(profile)?,
+        profile
+          .location
+          .iter()
+          .map(|location| location.line.iter().map(|line| line.line).collect())
+          .collect(),
+        thread_labels(profile)?,
+      ))
     }
 
     fn report(report_data: HashMap<Frames, isize>, frequency: i32) -> Report {
@@ -820,113 +964,90 @@ mod protobuf {
         frames: stack,
         thread_name: thread_name.to_owned(),
         thread_id,
-        sample_timestamp: SystemTime::UNIX_EPOCH,
+        sample_timestamp: None,
       }
     }
 
     #[test]
-    fn pprof_empty_report_has_required_metadata() -> std::result::Result<(), TestFailure> {
+    fn pprof_empty_report_has_required_metadata() -> std::result::Result<(), TestError> {
       let profile = profile_data(&ensure_ok(report(HashMap::new(), 100).pprof(), "empty pprof report should build")?)?;
 
-      ensure(profile.sample.is_empty(), "empty report should not contain samples")?;
-      ensure(string_at(&profile, 0)?.is_empty(), "first string table entry should be empty")?;
-      ensure_eq(&profile.sample_type.len(), &2, "profile should contain sample and cpu value types")?;
-      ensure(
-        string_at(&profile, profile.sample_type[0].ty)? == SAMPLES,
-        "first value type should be samples",
-      )?;
-      ensure(
-        string_at(&profile, profile.sample_type[0].unit)? == COUNT,
-        "first value unit should be count",
-      )?;
-      ensure(
-        string_at(&profile, profile.sample_type[1].ty)? == CPU,
-        "second value type should be cpu",
-      )?;
-      ensure(
-        string_at(&profile, profile.sample_type[1].unit)? == NANOSECONDS,
-        "second value unit should be nanoseconds",
-      )?;
-      ensure_eq(&profile.period, &10_000_000, "profile period should match frequency")?;
-      ensure_eq(&profile.duration_nanos, &250_000_000, "profile duration should be encoded")
+      ensure_eq(
+        (
+          profile.sample.len(),
+          string_at(&profile, 0)?,
+          value_types(&profile)?,
+          profile.period,
+          profile.duration_nanos,
+        ),
+        (
+          0,
+          String::new(),
+          vec![(SAMPLES.to_owned(), COUNT.to_owned()), (CPU.to_owned(), NANOSECONDS.to_owned())],
+          10_000_000,
+          250_000_000,
+        ),
+        "empty report should contain no samples, an empty first string, the samples/count and cpu/nanoseconds value types, the \
+         frequency's period and the encoded duration",
+      )
+      .map(drop)
+      .map_err(TestError::from)
     }
 
     #[test]
-    fn pprof_rejects_non_positive_frequency() -> std::result::Result<(), TestFailure> {
-      for frequency in [0, -1] {
-        ensure(
-          report(HashMap::new(), frequency).pprof().err().map(|err| err.to_string())
-            == Some(format!(
-              "invalid profiler frequency {frequency}; expected a positive sampling frequency"
-            )),
-          "pprof report should reject non-positive frequencies before computing period or sample duration",
-        )?;
-      }
-      Ok(())
+    fn pprof_rejects_non_positive_frequency() -> std::result::Result<(), ComparisonFailure<[Option<String>; 2], [Option<String>; 2]>> {
+      ensure_eq(
+        [0, -1].map(|frequency| report(HashMap::new(), frequency).pprof().err().map(|err| err.to_string())),
+        [0, -1].map(|frequency| {
+          Some(format!(
+            "invalid profiler frequency {frequency}; expected a positive sampling frequency"
+          ))
+        }),
+        "pprof report should reject non-positive frequencies before computing period or sample duration",
+      )
+      .map(drop)
     }
 
     #[test]
-    fn pprof_report_maps_thread_label_and_sample_values() -> std::result::Result<(), TestFailure> {
+    fn pprof_report_maps_thread_label_and_sample_values() -> std::result::Result<(), TestError> {
       let frames = test_frames("worker-thread", 7, vec![vec![test_symbol(b"sampled_function", 42, "src/lib.rs")]]);
       let report_data = HashMap::from([(frames, 3)]);
 
       let profile = profile_data(&ensure_ok(report(report_data, 100).pprof(), "pprof report should build")?)?;
 
-      ensure_eq(&profile.sample.len(), &1, "profile should contain one sample")?;
-      let sample = &profile.sample[0];
-      ensure(
-        sample.value == vec![3, 30_000_000],
-        "sample values should contain count and cpu nanos",
-      )?;
-      ensure(sample.location_id == vec![1], "sample should point at first location")?;
-      ensure_eq(&profile.function.len(), &1, "profile should contain one function")?;
-      ensure(
-        string_at(&profile, profile.function[0].name)? == "sampled_function",
-        "function name should use string table",
-      )?;
-      ensure(
-        string_at(&profile, profile.function[0].filename)? == "src/lib.rs",
-        "filename should use string table",
-      )?;
-      ensure_eq(&profile.location.len(), &1, "profile should contain one location")?;
-      ensure_eq(&profile.location[0].line[0].line, &42, "line number should be encoded")?;
-
-      let thread_label = ensure_some(
-        sample
-          .label
-          .iter()
-          .find(|label| string_at(&profile, label.key).is_ok_and(|value| value == THREAD)),
-        "thread label should be present",
-      )?;
-      ensure(
-        string_at(&profile, thread_label.str_index)? == "worker-thread",
-        "thread label should use thread name",
+      ensure_eq(
+        encoded_profile(&profile)?,
+        (
+          vec![(vec![3, 30_000_000], vec![1])],
+          vec![("sampled_function".to_owned(), "src/lib.rs".to_owned())],
+          vec![vec![42]],
+          vec!["worker-thread".to_owned()],
+        ),
+        "the one sample should carry its count and cpu nanos, point at the first location, name its function, filename and line through \
+         the string table, and label its thread by name",
       )
+      .map(drop)
+      .map_err(TestError::from)
     }
 
     #[test]
-    fn pprof_report_uses_thread_id_label_when_thread_name_is_empty() -> std::result::Result<(), TestFailure> {
+    fn pprof_report_uses_thread_id_label_when_thread_name_is_empty() -> std::result::Result<(), TestError> {
       let frames = test_frames("", 42, vec![vec![test_symbol(b"sampled_function", 42, "src/lib.rs")]]);
       let report_data = HashMap::from([(frames, 1)]);
 
       let profile = profile_data(&ensure_ok(report(report_data, 100).pprof(), "pprof report should build")?)?;
-      let sample = ensure_some(profile.sample.first(), "profile should contain one sample")?;
-      let thread_label = ensure_some(
-        sample
-          .label
-          .iter()
-          .find(|label| string_at(&profile, label.key).is_ok_and(|value| value == THREAD)),
-        "thread label should be present",
-      )?;
 
-      ensure(
-        string_at(&profile, thread_label.str_index)? == "42",
+      ensure_eq(
+        thread_labels(&profile)?,
+        vec!["42".to_owned()],
         "unnamed thread labels should fall back to the thread id",
       )
+      .map(drop)
+      .map_err(TestError::from)
     }
 
     #[test]
-    fn pprof_preserves_location_order_for_multi_frame_samples() -> std::result::Result<(), TestFailure> {
+    fn pprof_preserves_location_order_for_multi_frame_samples() -> std::result::Result<(), TestError> {
       let frames = test_frames("ordered-thread", 7, vec![
         vec![test_symbol(b"outer_function", 10, "src/outer.rs")],
         vec![test_symbol(b"inner_function", 20, "src/inner.rs")],
@@ -936,57 +1057,43 @@ mod protobuf {
         report(HashMap::from([(frames, 1)]), 100).pprof(),
         "multi-frame pprof report should build",
       )?)?;
-      let sample = ensure_some(profile.sample.first(), "profile should contain one sample")?;
 
-      ensure(
-        sample.location_id == vec![1, 2],
-        "pprof sample should preserve flattened frame location order",
-      )?;
-      ensure_eq(&profile.function.len(), &2, "profile should contain both functions")?;
-      ensure(
-        string_at(&profile, profile.function[0].name)? == "outer_function",
-        "first function should correspond to the first frame",
-      )?;
-      ensure(
-        string_at(&profile, profile.function[1].name)? == "inner_function",
-        "second function should correspond to the second frame",
-      )?;
       ensure_eq(
-        &profile.location[0].line[0].line,
-        &10,
-        "first location should preserve first frame line",
-      )?;
-      ensure_eq(
-        &profile.location[1].line[0].line,
-        &20,
-        "second location should preserve second frame line",
+        encoded_profile(&profile)?,
+        (
+          vec![(vec![1, 10_000_000], vec![1, 2])],
+          vec![
+            ("outer_function".to_owned(), "src/outer.rs".to_owned()),
+            ("inner_function".to_owned(), "src/inner.rs".to_owned()),
+          ],
+          vec![vec![10], vec![20]],
+          vec!["ordered-thread".to_owned()],
+        ),
+        "pprof sample should preserve flattened frame location order, with each function and line in frame order",
       )
+      .map(drop)
+      .map_err(TestError::from)
     }
 
     #[test]
-    fn pprof_thread_label_uses_thread_id_when_name_is_empty() -> std::result::Result<(), TestFailure> {
+    fn pprof_thread_label_uses_thread_id_when_name_is_empty() -> std::result::Result<(), TestError> {
       let frames = test_frames("", 9, Vec::new());
       let profile = profile_data(&ensure_ok(
         report(HashMap::from([(frames, 1)]), 100).pprof(),
         "pprof report should build",
       )?)?;
-      let sample = ensure_some(profile.sample.first(), "profile should contain sample")?;
-      let thread_label = ensure_some(
-        sample
-          .label
-          .iter()
-          .find(|label| string_at(&profile, label.key).is_ok_and(|value| value == THREAD)),
-        "thread label should be present",
-      )?;
 
-      ensure(
-        string_at(&profile, thread_label.str_index)? == "9",
+      ensure_eq(
+        thread_labels(&profile)?,
+        vec!["9".to_owned()],
         "thread label should use thread id when thread name is empty",
       )
+      .map(drop)
+      .map_err(TestError::from)
     }
 
     #[test]
-    fn pprof_reuses_locations_for_duplicate_symbol_names() -> std::result::Result<(), TestFailure> {
+    fn pprof_reuses_locations_for_duplicate_symbol_names() -> std::result::Result<(), TestError> {
       let first = test_frames("first-thread", 1, vec![vec![test_symbol(b"shared_function", 7, "src/shared.rs")]]);
       let second = test_frames("second-thread", 2, vec![vec![test_symbol(b"shared_function", 7, "src/shared.rs")]]);
       let profile = profile_data(&ensure_ok(
@@ -994,17 +1101,17 @@ mod protobuf {
         "pprof report should build",
       )?)?;
 
-      ensure_eq(&profile.sample.len(), &2, "profile should contain both samples")?;
-      ensure_eq(&profile.function.len(), &1, "duplicate symbol names should share one function")?;
-      ensure_eq(&profile.location.len(), &1, "duplicate symbol names should share one location")?;
-      ensure(
-        profile.sample.iter().all(|sample| sample.location_id == vec![1]),
-        "both samples should point at reused location",
+      ensure_eq(
+        (profile.function.len(), profile.location.len(), sample_locations(&profile)),
+        (1, 1, vec![vec![1], vec![1]]),
+        "duplicate symbol names should share one function and one location that both samples point at",
       )
+      .map(drop)
+      .map_err(TestError::from)
     }
 
     #[test]
-    fn pprof_clamps_pre_epoch_start_time_to_zero() -> std::result::Result<(), TestFailure> {
+    fn pprof_clamps_pre_epoch_start_time_to_zero() -> std::result::Result<(), TestError> {
       let report = Report {
         data:   HashMap::new(),
         timing: ReportTiming {
@@ -1017,10 +1124,12 @@ mod protobuf {
       let profile = profile_data(&ensure_ok(report.pprof(), "pre-epoch pprof report should build")?)?;
 
       ensure_eq(
-        &profile.time_nanos,
-        &0,
+        profile.time_nanos,
+        0,
         "pprof report should clamp pre-epoch start times to zero nanos",
       )
+      .map(drop)
+      .map_err(TestError::from)
     }
   }
 }

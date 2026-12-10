@@ -78,30 +78,31 @@ fn find_objects() -> Vec<Module<Vec<u8>>> {
 
 #[cfg(test)]
 mod tests {
-  use strict_test_support::TestFailure;
-  use strict_test_support::ensure;
-  use strict_test_support::ensure_ok;
+  use strict_test_support::PredicateFailure;
+  use strict_test_support::ensure_that;
 
   use super::*;
 
-  #[test]
-  fn open_mmap_ignores_missing_paths() -> std::result::Result<(), TestFailure> {
-    let dir = ensure_ok(tempfile::tempdir(), "tempdir should be created")?;
-    let missing_path = dir.path().join("missing-object");
+  /// Temporary-directory creation followed by the mapping attempted beneath it.
+  type MappingAttempt = std::io::Result<Option<Mmap>>;
 
-    ensure(
-      open_mmap(&missing_path).is_none(),
-      "missing shared-library paths should not create memory maps",
+  #[test]
+  fn open_mmap_ignores_missing_paths() -> std::result::Result<(), PredicateFailure<MappingAttempt>> {
+    ensure_that(
+      tempfile::tempdir().map(|dir| open_mmap(&dir.path().join("missing-object"))),
+      "tempdir should be created and missing shared-library paths should not create memory maps",
+      |attempt| matches!(*attempt, Ok(None)),
     )
+    .map(drop)
   }
 
   #[test]
-  fn open_mmap_ignores_directory_paths() -> std::result::Result<(), TestFailure> {
-    let dir = ensure_ok(tempfile::tempdir(), "tempdir should be created")?;
-
-    ensure(
-      open_mmap(dir.path()).is_none(),
-      "directory shared-library paths should not create memory maps",
+  fn open_mmap_ignores_directory_paths() -> std::result::Result<(), PredicateFailure<MappingAttempt>> {
+    ensure_that(
+      tempfile::tempdir().map(|dir| open_mmap(dir.path())),
+      "tempdir should be created and directory shared-library paths should not create memory maps",
+      |attempt| matches!(*attempt, Ok(None)),
     )
+    .map(drop)
   }
 }

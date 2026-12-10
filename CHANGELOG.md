@@ -4,6 +4,13 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Changed
+- `Frames::sample_timestamp` is now `Option<SystemTime>`. It is `None` when the sample time is not a representable system time.
+- Sample timestamps are derived from the wall-clock time read when profiling starts plus the monotonic time elapsed since then. They no longer follow wall-clock adjustments made while a profile is running.
+- `ProfilerGuardBuilder::build` reads the wall clock before installing the signal handler and returns `Error::WallClock` or `Error::WallClockRange` when that read fails. `Error` gains those two variants.
+
 ## [0.15.0] - 202
 
 ### Added

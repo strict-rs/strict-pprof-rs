@@ -22,6 +22,12 @@ pub enum Error {
   InvalidFlamegraphOptions(String),
   #[error("failed to write flamegraph SVG: {0}")]
   FlamegraphOutput(#[source] std::io::Error),
+  /// The wall clock could not be read or its sample does not fit the calendar.
+  #[error("failed to read the wall clock: {0}")]
+  WallClock(#[from] chrono::ClockError),
+  /// The sampled calendar instant cannot be represented as a host system time.
+  #[error("wall-clock sample is not a representable system time: {0}")]
+  WallClockRange(#[from] chrono::SystemTimeRangeError<chrono::Utc>),
 }
 
 pub type Result<T> = std::result::Result<T, Error>;
@@ -29,11 +35,17 @@ pub type Result<T> = std::result::Result<T, Error>;
 #[cfg(test)]
 mod tests {
   use std::error::Error as _;
+  use std::time::SystemTime;
 
-  use strict_test_support::TestFailure;
-  use strict_test_support::ensure_all;
+  use strict_test_support::ComparisonFailure;
+  use strict_test_support::PredicateFailure;
+  use strict_test_support::ensure_eq;
+  use strict_test_support::ensure_that;
 
   use super::Error;
+
+  /// Display text of each domain error paired with whether it exposes no lower-level source.
+  type RenderedErrors = [(String, bool); 5];
 
   fn io_source_kind(error: &Error) -> Option<std::io::ErrorKind> {
     error
@@ -43,103 +55,82 @@ mod tests {
   }
 
   #[test]
-  fn domain_errors_expose_stable_messages_without_sources() -> std::result::Result<(), TestFailure> {
-    let profiler_initialization = Error::ProfilerInitialization;
-    let invalid_frequency = Error::InvalidFrequency(0);
-    let already_running = Error::AlreadyRunning;
-    let not_running = Error::NotRunning;
-    let invalid_flamegraph_options = Error::InvalidFlamegraphOptions("frame_height must be greater than zero".to_owned());
+  fn domain_errors_expose_stable_messages_without_sources() -> std::result::Result<(), ComparisonFailure<RenderedErrors, RenderedErrors>> {
+    let observed = [
+      Error::ProfilerInitialization,
+      Error::InvalidFrequency(0),
+      Error::AlreadyRunning,
+      Error::NotRunning,
+      Error::InvalidFlamegraphOptions("frame_height must be greater than zero".to_owned()),
+    ]
+    .map(|error| (error.to_string(), error.source().is_none()));
 
-    ensure_all(&[
-      (
-        profiler_initialization.to_string() == "profiler failed to initialize",
-        "profiler initialization error should describe profiler setup failure",
-      ),
-      (
-        invalid_frequency.to_string() == "invalid profiler frequency 0; expected a positive sampling frequency",
-        "invalid frequency error should include rejected frequency",
-      ),
-      (
-        already_running.to_string() == "profiler is already running",
-        "already-running error should describe duplicate start failure",
-      ),
-      (
-        not_running.to_string() == "profiler is not running",
-        "not-running error should describe inactive stop failure",
-      ),
-      (
-        invalid_flamegraph_options.to_string() == "invalid flamegraph options: frame_height must be greater than zero",
-        "flamegraph option errors should include the invalid option message",
-      ),
-      (
-        profiler_initialization.source().is_none(),
-        "profiler initialization errors should not expose a lower-level source error",
-      ),
-      (
-        invalid_frequency.source().is_none(),
-        "invalid frequency errors should not expose a lower-level source error",
-      ),
-      (
-        already_running.source().is_none(),
-        "already-running errors should not expose a lower-level source error",
-      ),
-      (
-        not_running.source().is_none(),
-        "not-running errors should not expose a lower-level source error",
-      ),
-      (
-        invalid_flamegraph_options.source().is_none(),
-        "invalid flamegraph option errors should not expose a lower-level source error",
-      ),
-    ])
+    ensure_eq(
+      observed,
+      [
+        "profiler failed to initialize",
+        "invalid profiler frequency 0; expected a positive sampling frequency",
+        "profiler is already running",
+        "profiler is not running",
+        "invalid flamegraph options: frame_height must be greater than zero",
+      ]
+      .map(|message| (message.to_owned(), true)),
+      "domain errors should render their stable messages and expose no lower-level source error",
+    )
+    .map(drop)
   }
 
   #[test]
-  fn wrapped_errors_preserve_display_and_source_context() -> std::result::Result<(), TestFailure> {
-    let signal_error = Error::from(nix::errno::Errno::EINVAL);
-    let sample_storage_error = Error::from(std::io::Error::from(std::io::ErrorKind::NotFound));
-    let perf_map_file_error = Error::PerfMapFile(std::io::Error::from(std::io::ErrorKind::PermissionDenied));
-    let flamegraph_output_error = Error::FlamegraphOutput(std::io::Error::from(std::io::ErrorKind::BrokenPipe));
+  fn wrapped_errors_preserve_display_and_source_context() -> std::result::Result<(), PredicateFailure<[Error; 4]>> {
+    ensure_that(
+      [
+        Error::from(nix::errno::Errno::EINVAL),
+        Error::from(std::io::Error::from(std::io::ErrorKind::NotFound)),
+        Error::PerfMapFile(std::io::Error::from(std::io::ErrorKind::PermissionDenied)),
+        Error::FlamegraphOutput(std::io::Error::from(std::io::ErrorKind::BrokenPipe)),
+      ],
+      "wrapped errors should name their operation and preserve the lower-level source context",
+      |errors| {
+        let [ref signal, ref sample_storage, ref perf_map_file, ref flamegraph_output] = *errors;
+        let signal_text = signal.to_string();
+        signal_text.contains("failed to update SIGPROF signal handler")
+          && signal_text.contains("EINVAL")
+          && signal.source().is_some()
+          && sample_storage
+            .to_string()
+            .contains("failed to store collected profiler samples")
+          && io_source_kind(sample_storage) == Some(std::io::ErrorKind::NotFound)
+          && perf_map_file.to_string().contains("failed to ensure perf map file")
+          && io_source_kind(perf_map_file) == Some(std::io::ErrorKind::PermissionDenied)
+          && flamegraph_output.to_string().contains("failed to write flamegraph SVG")
+          && io_source_kind(flamegraph_output) == Some(std::io::ErrorKind::BrokenPipe)
+      },
+    )
+    .map(drop)
+  }
 
-    ensure_all(&[
-      (
-        signal_error.to_string().contains("failed to update SIGPROF signal handler"),
-        "signal-handler display should name SIGPROF setup",
-      ),
-      (
-        signal_error.to_string().contains("EINVAL"),
-        "signal-handler display should preserve the underlying errno",
-      ),
-      (
-        signal_error.source().is_some(),
-        "signal-handler error conversion should preserve source error",
-      ),
-      (
-        sample_storage_error
-          .to_string()
-          .contains("failed to store collected profiler samples"),
-        "sample-storage display should name sample storage",
-      ),
-      (
-        io_source_kind(&sample_storage_error) == Some(std::io::ErrorKind::NotFound),
-        "sample-storage error conversion should preserve source context",
-      ),
-      (
-        perf_map_file_error.to_string().contains("failed to ensure perf map file"),
-        "perf-map display should name perf map setup",
-      ),
-      (
-        io_source_kind(&perf_map_file_error) == Some(std::io::ErrorKind::PermissionDenied),
-        "perf-map file errors should preserve source context",
-      ),
-      (
-        flamegraph_output_error.to_string().contains("failed to write flamegraph SVG"),
-        "flamegraph display should name SVG output",
-      ),
-      (
-        io_source_kind(&flamegraph_output_error) == Some(std::io::ErrorKind::BrokenPipe),
-        "flamegraph output errors should preserve source context",
-      ),
-    ])
+  #[test]
+  fn wall_clock_errors_name_the_clock_and_keep_their_chrono_sources() -> std::result::Result<(), PredicateFailure<[Error; 2]>> {
+    ensure_that(
+      [
+        Error::from(chrono::ClockError::from(chrono::DateTimeConversionError::SystemTime {
+          sample: SystemTime::UNIX_EPOCH,
+        })),
+        Error::from(chrono::SystemTimeRangeError {
+          instant: chrono::DateTime::<chrono::Utc>::UNIX_EPOCH,
+        }),
+      ],
+      "wall-clock errors should name the clock failure and keep the chrono error as their source",
+      |errors| {
+        let [ref unreadable, ref unrepresentable] = *errors;
+        unreadable.to_string().contains("failed to read the wall clock")
+          && unreadable.source().is_some_and(|source| source.is::<chrono::ClockError>())
+          && unrepresentable.to_string().contains("not a representable system time")
+          && unrepresentable
+            .source()
+            .is_some_and(|source| source.is::<chrono::SystemTimeRangeError<chrono::Utc>>())
+      },
+    )
+    .map(drop)
   }
 }

@@ -131,9 +131,9 @@ impl super::Trace for Trace {
   where
     Self: Sized,
   {
-    // For Linux, this `try_write` should always succeed, because `SIGPROF` will never be delivered to
-    // another thread while the signal handler is running. However, I'm not sure about other OSes, so
-    // we use `try_write` to be safe instead of using `static mut` and `unsafe` directly.
+    // For Linux, this `try_write` should always succeed, because `SIGPROF` will never be delivered
+    // to another thread while the signal handler is running. However, I'm not sure about other
+    // OSes, so we use `try_write` to be safe instead of using `static mut` and `unsafe` directly.
     let Some(mut unwinder) = UNWINDER.try_write() else {
       return;
     };
@@ -144,7 +144,7 @@ impl super::Trace for Trace {
 
 #[cfg(test)]
 mod tests {
-  use strict_test_support::TestFailure;
+  use strict_test_support::ConditionFailure;
   use strict_test_support::ensure;
 
   use super::*;
@@ -156,20 +156,21 @@ mod tests {
     all(target_arch = "x86_64", target_os = "macos")
   ))]
   #[test]
-  fn null_signal_context_has_no_registers() -> std::result::Result<(), TestFailure> {
+  fn null_signal_context_has_no_registers() -> std::result::Result<(), ConditionFailure> {
     ensure(
       get_regs_from_context(std::ptr::null_mut()).is_none(),
       "null signal context should not produce unwind registers",
     )
+    .map(drop)
   }
 
   #[test]
-  fn read_stack_rejects_unreadable_null_address() -> std::result::Result<(), TestFailure> {
-    ensure(read_stack(0).is_err(), "null stack addresses should not be read")
+  fn read_stack_rejects_unreadable_null_address() -> std::result::Result<(), ConditionFailure> {
+    ensure(read_stack(0).is_err(), "null stack addresses should not be read").map(drop)
   }
 
   #[test]
-  fn iter_frames_returns_without_context_registers() -> std::result::Result<(), TestFailure> {
+  fn iter_frames_returns_without_context_registers() -> std::result::Result<(), ConditionFailure> {
     let mut unwinder = FramehopUnwinder::new();
     let mut frame_seen = false;
 
@@ -178,11 +179,11 @@ mod tests {
       true
     });
 
-    ensure(!frame_seen, "missing context registers should not invoke frame callbacks")
+    ensure(!frame_seen, "missing context registers should not invoke frame callbacks").map(drop)
   }
 
   #[test]
-  fn trace_returns_when_unwinder_lock_is_busy() -> std::result::Result<(), TestFailure> {
+  fn trace_returns_when_unwinder_lock_is_busy() -> std::result::Result<(), ConditionFailure> {
     let _guard = UNWINDER.write();
     let mut frame_seen = false;
 
@@ -191,6 +192,6 @@ mod tests {
       true
     });
 
-    ensure(!frame_seen, "busy unwinder lock should skip tracing without invoking callbacks")
+    ensure(!frame_seen, "busy unwinder lock should skip tracing without invoking callbacks").map(drop)
   }
 }

@@ -118,28 +118,30 @@ pub mod criterion;
 
 #[cfg(test)]
 mod tests {
-  use strict_test_support::TestFailure;
+  use strict_test_support::ComparisonFailure;
   use strict_test_support::ensure_eq;
 
   use super::*;
 
   #[test]
-  fn max_thread_name_matches_fixed_profiler_buffer_contract() -> std::result::Result<(), TestFailure> {
+  fn max_thread_name_matches_fixed_profiler_buffer_contract() -> std::result::Result<(), ComparisonFailure<usize, usize>> {
     ensure_eq(
-      &MAX_THREAD_NAME,
-      &16,
+      MAX_THREAD_NAME,
+      16,
       "thread-name buffer width should match the profiler's fixed native-name contract",
     )
+    .map(drop)
   }
 
   #[test]
-  fn max_depth_matches_enabled_feature_contract() -> std::result::Result<(), TestFailure> {
+  fn max_depth_matches_enabled_feature_contract() -> std::result::Result<(), ComparisonFailure<usize, usize>> {
     #[cfg(feature = "large-depth")]
-    ensure_eq(&MAX_DEPTH, &1024, "large-depth feature should select 1024 stack frames")?;
+    let (expected, context) = (1024, "large-depth feature should select 1024 stack frames");
     #[cfg(all(feature = "huge-depth", not(feature = "large-depth")))]
-    ensure_eq(&MAX_DEPTH, &512, "huge-depth feature should select 512 stack frames")?;
+    let (expected, context) = (512, "huge-depth feature should select 512 stack frames");
     #[cfg(not(any(feature = "large-depth", feature = "huge-depth")))]
-    ensure_eq(&MAX_DEPTH, &128, "default stack depth should be 128 frames")?;
-    Ok(())
+    let (expected, context) = (128, "default stack depth should be 128 frames");
+
+    ensure_eq(MAX_DEPTH, expected, context).map(drop)
   }
 }

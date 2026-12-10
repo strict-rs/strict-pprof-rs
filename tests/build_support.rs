@@ -3,9 +3,12 @@ mod build_support;
 
 use build_support::BackendCfg;
 use build_support::selected_backend_cfg;
-use strict_test_support::TestFailure;
-use strict_test_support::ensure;
+use strict_test_support::ComparisonFailure;
 use strict_test_support::ensure_eq;
+
+/// What one case requires, paired with a backend selection that is absent when no backend cfg is
+/// emitted.
+type Selection = (&'static str, Option<BackendCfg>);
 
 struct BackendFeatures {
   framehop:      bool,
@@ -20,17 +23,8 @@ struct BackendSelectionCase {
   context:          &'static str,
 }
 
-fn ensure_backend_selection(case: &BackendSelectionCase) -> Result<(), TestFailure> {
-  ensure(
-    selected_backend_cfg(
-      case.target_arch, case.target_os, case.features.framehop, case.features.frame_pointer,
-    ) == case.expected_backend,
-    case.context,
-  )
-}
-
 #[test]
-fn selects_backend_cfg_from_target_and_enabled_features() -> Result<(), TestFailure> {
+fn selects_backend_cfg_from_target_and_enabled_features() -> Result<(), ComparisonFailure<Vec<Selection>, Vec<Selection>>> {
   let cases = [
     BackendSelectionCase {
       target_arch:      "x86_64",
@@ -124,23 +118,37 @@ fn selects_backend_cfg_from_target_and_enabled_features() -> Result<(), TestFail
     },
   ];
 
-  for case in &cases {
-    ensure_backend_selection(case)?;
-  }
-
-  Ok(())
+  ensure_eq(
+    cases
+      .iter()
+      .map(|case| {
+        let selected = selected_backend_cfg(
+          case.target_arch, case.target_os, case.features.framehop, case.features.frame_pointer,
+        );
+        (case.context, selected)
+      })
+      .collect::<Vec<_>>(),
+    cases
+      .iter()
+      .map(|case| (case.context, case.expected_backend))
+      .collect::<Vec<_>>(),
+    "each target and feature combination should select its expected backend cfg",
+  )
+  .map(drop)
 }
 
 #[test]
-fn backend_cfgs_expose_expected_cargo_directives() -> Result<(), TestFailure> {
+fn backend_cfgs_expose_expected_cargo_directives() -> Result<(), ComparisonFailure<[&'static str; 2], [&'static str; 2]>> {
   ensure_eq(
-    &BackendCfg::Framehop.cargo_cfg_directive(),
-    &"cargo:rustc-cfg=pprof_framehop_backend",
-    "framehop backend should emit the framehop cfg directive",
-  )?;
-  ensure_eq(
-    &BackendCfg::FramePointer.cargo_cfg_directive(),
-    &"cargo:rustc-cfg=pprof_frame_pointer_backend",
-    "frame-pointer backend should emit the frame-pointer cfg directive",
+    [
+      BackendCfg::Framehop.cargo_cfg_directive(),
+      BackendCfg::FramePointer.cargo_cfg_directive(),
+    ],
+    [
+      "cargo:rustc-cfg=pprof_framehop_backend",
+      "cargo:rustc-cfg=pprof_frame_pointer_backend",
+    ],
+    "framehop and frame-pointer backends should each emit their own cfg directive",
   )
+  .map(drop)
 }

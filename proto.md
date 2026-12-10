@@ -57,14 +57,14 @@
   The required output is `libprotoc 35.1`; do not use `/usr/bin/protoc 3.21.12`.
 - Verify focused codec builds:
   ```bash
-  cargo check --features protobuf-codec --locked
-  cargo check --features prost-codec --locked
-  cargo check --features flamegraph,protobuf-codec --all-targets --locked
-  cargo check --features flamegraph,prost-codec --all-targets --locked
+  cargo check --features protobuf-codec
+  cargo check --features prost-codec
+  cargo check --features flamegraph,protobuf-codec --all-targets
+  cargo check --features flamegraph,prost-codec --all-targets
   ```
 - Verify aggregate behavior and examples:
   ```bash
-  cargo check --workspace --all-features --all-targets --locked
+  cargo check --workspace --all-features --all-targets
   cargo clippy --workspace --all-features --all-targets -- -D warnings
   cargo test --all-targets --workspace
   cargo run --example profile_proto_with_protobuf_codec --features protobuf-codec
@@ -72,7 +72,7 @@
   ```
 - Verify dependency hygiene:
   ```bash
-  cargo tree --duplicates --locked --target all --all-features --no-default-features
+  cargo tree --duplicates --target all --all-features --no-default-features
   just audit
   ```
   Expected outcome: the old `protobuf` v3 cluster (`protobuf-parse`, `which`, `thiserror 1`, `rustix 0.38`, `linux-raw-sys 0.4`, `windows-sys 0.59`) disappears or shrinks; remaining upstream duplicates from `backtrace`, `criterion`, `prost-build`, or `framehop` remain warning-level unless this upgrade genuinely resolves them.

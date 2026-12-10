@@ -64,7 +64,7 @@ Treat disconnected modules and command groups as architectural findings, then re
 The profiling pipeline is split between signal-handler-safe capture and post-sampling report generation.
 
 - `profiler.rs` owns `ProfilerGuardBuilder` / `ProfilerGuard`, installs and uninstalls the `SIGPROF` handler, applies shared-library blocklists, and records samples into the collector.
-- `timer.rs` owns the `setitimer` interval timer and `ReportTiming` metadata.
+- `timer.rs` owns the `setitimer` interval timer, the `SamplingStart` wall-clock and monotonic start pair, and `ReportTiming` metadata.
 - `backtrace/` owns unwinder abstraction and backends: `backtrace_rs.rs` for the default `backtrace` crate path, `frame_pointer.rs` for frame-pointer walking, and `framehop_unwinder.rs` plus `framehop_unwinder/shlib.rs` for `framehop` unwind info.
 - `collector.rs` owns the signal-conscious aggregation structures: `Collector`, `HashCounter`, `Bucket`, and temp-file-backed spill storage.
 - `frames.rs` owns `UnresolvedFrames`, `Frames`, and `Symbol`; raw addresses are captured during sampling and symbolized after sampling.
@@ -75,7 +75,7 @@ The profiling pipeline is split between signal-handler-safe capture and post-sam
 - `criterion.rs` behind `criterion` wires `PProfProfiler` into Criterion's profiling hook.
 - `build.rs` owns protobuf generation from `proto/profile.proto`: `protobuf-codec` uses the `proto`-pinned exact `protoc 35.1` compiler and writes generated v4 bindings under `OUT_DIR/protobuf_generated/proto/`, while `prost-codec` refreshes the committed `proto/perftools.profiles.rs` artifact when the proto or generator config fingerprint changes.
 
-Code reachable from `perf_signal_handler` must stay allocation-conscious, nonblocking, and panic-averse. Symbolication, demangling, report aggregation, protobuf creation, and SVG rendering happen outside that signal-handler boundary and may use ordinary owned data structures and typed errors.
+Code reachable from `perf_signal_handler` must stay allocation-conscious, nonblocking, and panic-averse, and it reads no wall clock: each sample time is derived from the `SamplingStart` that `Profiler::start` captures before installing the handler. Symbolication, demangling, report aggregation, protobuf creation, and SVG rendering happen outside that signal-handler boundary and may use ordinary owned data structures and typed errors.
 
 ## Canonical Workflows
 
@@ -137,7 +137,7 @@ Only `cpp` is enabled by default. Feature work must preserve the intended preced
 - `perfmaps` enables dynamic symbol lookup through `arc-swap` and `/tmp/perf-<pid>.map`.
 - `large-depth` and `huge-depth` change `MAX_DEPTH`; do not enable both intentionally.
 
-Run the relevant feature command when changing feature declarations, generated protobuf bindings, flamegraph behavior, or backend selection: `just x proto setup` to install and validate pinned `protoc`, `just x proto gen` to drive both codec generators, `just x proto update` to force-refresh the committed `prost` binding, `just x matrix` for the protobuf/prost validation matrix, `just hack` for the full feature matrix, `cargo check --features flamegraph --locked`, `cargo check --features prost-codec --locked`, and `cargo check --features protobuf-codec --locked` for focused confirmation.
+Run the relevant feature command when changing feature declarations, generated protobuf bindings, flamegraph behavior, or backend selection: `just x proto setup` to install and validate pinned `protoc`, `just x proto gen` to drive both codec generators, `just x proto update` to force-refresh the committed `prost` binding, `just x matrix` for the protobuf/prost validation matrix, `just hack` for the full feature matrix, `cargo check --features flamegraph`, `cargo check --features prost-codec`, and `cargo check --features protobuf-codec` for focused confirmation.
 
 ## Implementation Constraints
 
@@ -181,8 +181,9 @@ Common things that fail to compile here but compile elsewhere:
 - Keep unit tests adjacent to the code they cover with `#[cfg(test)] mod tests`.
 - Use clear test names such as `detects_overflow` or `adds_small_values`.
 - Put executable examples in public API docs so `just test-doc` exercises them.
-- **Tests are panic-free** (assertion macros, `unwrap`, `expect`, `panic!`, `proptest!` / `prop_assert*` / `prop_assume!`, etc., are all banned). Signal failure by returning `Result<(), TestFailure>` through the `ensure*` helpers from `strict-test-support`.
-- **Property tests** declare the strict `proptest` fork directly: build strategies and combinators through `proptest`, then execute them through `proptest::strict::ensure_property`. The property closure returns `Result<(), TestFailure>` and uses the generic `strict_test_support::ensure*` assertions like any test body. The strict runner is deterministically seeded; `just fuzz` reruns the suite with a random seed for an exploratory entropy run.
+- **Tests are panic-free** (assertion macros, `unwrap`, `expect`, `panic!`, `proptest!` / `prop_assert*` / `prop_assume!`, etc., are all banned). Use the `strict-test-support` `ensure*` helpers and return their concrete typed assertion failures, or compose heterogeneous failures in a test-owned `thiserror` enum. `TestFailure` owns fixture failures; it is not a conversion target for generic assertion failures.
+- **Assertions preserve native subjects.** Use `ensure_eq` / `ensure_ne` for native comparisons and `ensure_that` to inspect a complete subject by reference. Success retains the original values; failures retain those same values in `ComparisonFailure` / `PredicateFailure`. `ensure_some` / `ensure_ok` preserve native absence and errors through `OptionFailure` / `ResultFailure`. Reserve `ensure` / `ensure_all` for intrinsically boolean inputs; pass an owned iterator to `ensure_all` and preserve its `CheckBatch` or `CheckBatchFailure`, including accepted checks and the native remainder. Keep richer values, prior observations, and resource owners intact through composed checks. Only the terminal `#[test]` or doctest return adapts completed successful checks to `()` with `.map(drop)`; helpers return their complete typed outcomes and failures.
+- **Property tests** declare the strict `proptest` fork directly: build strategies and combinators through `proptest`, then execute them through `proptest::strict::ensure_property`. Use the generic `strict_test_support::ensure*` assertions inside the property closure and preserve their native failures through the runner's typed result contract. The strict runner is deterministically seeded; `just fuzz` reruns the suite with a random seed for an exploratory entropy run.
 - **Snapshot tests** temporarily go through `strict_test_support::ensure_snapshot` (`snapbox`'s Result-based `Assert::try_eq` behind the vocabulary), comparing rendered text against committed `tests/snapshots/<name>.snap` files. Refresh stale snapshots with `just snap-update` and review the rewritten files with `git diff`.
 - **Compile-diagnostics tests** declare the strict `trybuild` fork directly: create one mutable `trybuild::TestCases`, register both `pass` and `compile_fail` cases, and return its explicit typed `run()` result. Compare compile-fail fixtures against adjacent `.stderr` snapshots and require pass fixtures to compile and run cleanly. Refresh compiler diagnostics with `TRYBUILD=overwrite` and review the rewritten `.stderr` files with `git diff`; keep this signal separate from `SNAPSHOTS` because diagnostics churn with toolchain releases.
 

@@ -301,16 +301,54 @@ mod test_utils {
 mod tests {
   use std::collections::BTreeMap;
 
-  use strict_test_support::TestFailure;
-  use strict_test_support::ensure;
+  use strict_test_support::ComparisonFailure;
+  use strict_test_support::ResultFailure;
   use strict_test_support::ensure_eq;
   use strict_test_support::ensure_ok;
 
   use super::*;
 
+  /// Native fixture and assertion failures of tests that store entries in temporary files.
+  #[derive(Debug, thiserror::Error)]
+  enum TestError {
+    /// Temporary-file storage failed.
+    #[error(transparent)]
+    Io(#[from] ResultFailure<std::io::Error>),
+    /// Reconstructed sample counts differed from the inserted counts.
+    #[error(transparent)]
+    Samples(#[from] CountMismatch),
+    /// Buffered entries iterated in a different order.
+    #[error(transparent)]
+    Stored(#[from] ComparisonFailure<Vec<usize>, Vec<usize>>),
+    /// Buffered and flushed entries iterated differently.
+    #[error(transparent)]
+    Spilled(#[from] ComparisonFailure<SpilledEntries, SpilledEntries>),
+  }
+
+  /// Two per-group sample count lists that differed.
+  type CountMismatch = ComparisonFailure<Vec<isize>, Vec<isize>>;
+  /// Key and accumulated count of a bucket entry.
+  type KeyCount = (usize, isize);
+  /// What an insertion and an update of one key evicted, the bucket length afterwards, and its live
+  /// entries.
+  type BucketUpdate = ([Option<KeyCount>; 2], usize, Vec<KeyCount>);
+  /// What filling a bucket evicted, what the next insertion evicted, the bucket length afterwards,
+  /// and its live entries in key order.
+  type BucketSpill = ([Option<KeyCount>; 4], Option<KeyCount>, usize, Vec<KeyCount>);
+  /// Live entries of an empty bucket, what one insertion evicted, and the live entries afterwards.
+  type BucketIteration = (Vec<KeyCount>, Option<KeyCount>, Vec<KeyCount>);
+  /// Whether the buffer holds any entry, the first two iterated entries, and every iterated entry
+  /// in ascending order.
+  type SpilledEntries = (bool, Option<usize>, Option<usize>, Vec<usize>);
+
   const SAMPLE_GROUPS: usize = (1 << 12) * 4;
 
-  fn bucket_entries(bucket: &Bucket<usize>) -> Vec<(usize, isize)> {
+  /// Key and accumulated count of an entry evicted by a bucket insertion, absent without eviction.
+  fn evicted_entry(evicted: Option<Entry<usize>>) -> Option<KeyCount> {
+    evicted.map(|entry| (entry.item, entry.count))
+  }
+
+  fn bucket_entries(bucket: &Bucket<usize>) -> Vec<KeyCount> {
     bucket.iter().map(|entry| (entry.item, entry.count)).collect::<Vec<_>>()
   }
 
@@ -324,96 +362,80 @@ mod tests {
     }
   }
 
+  /// Compare the count reconstructed for every sample group with the count that group was inserted
+  /// with.
   fn ensure_reconstructed_counts<T, F>(
     real_map: &BTreeMap<T, isize>,
     sample_groups: usize,
     make_key: F,
-  ) -> std::result::Result<(), TestFailure>
+  ) -> std::result::Result<(Vec<isize>, Vec<isize>), CountMismatch>
   where
     T: Ord,
     F: Fn(usize) -> T,
   {
-    for sample_index in 0..sample_groups {
-      let expected_count = sample_count(sample_index);
-      let actual_count = real_map.get(&make_key(sample_index)).copied().unwrap_or_default();
-      ensure_eq(
-        &actual_count,
-        &expected_count,
-        "reconstructed count should match expected sample count",
-      )?;
-    }
-    Ok(())
-  }
-
-  #[test]
-  fn bucket_updates_existing_key_without_eviction_or_length_growth() -> std::result::Result<(), TestFailure> {
-    let mut bucket = Bucket::<usize>::default();
-
-    ensure(bucket.add(7, 2).is_none(), "first bucket insertion should not evict an entry")?;
-    ensure(
-      bucket.add(7, 3).is_none(),
-      "updating an existing bucket key should not evict an entry",
-    )?;
-
-    ensure_eq(&bucket.length, &1, "updating an existing key should not grow bucket length")?;
-    ensure(
-      bucket_entries(&bucket) == vec![(7, 5)],
-      "existing bucket key should accumulate counts in place",
+    ensure_eq(
+      (0..sample_groups)
+        .map(|sample_index| real_map.get(&make_key(sample_index)).copied().unwrap_or_default())
+        .collect::<Vec<_>>(),
+      (0..sample_groups).map(sample_count).collect::<Vec<_>>(),
+      "reconstructed counts should match the expected sample counts",
     )
   }
 
   #[test]
-  fn bucket_eviction_spills_lowest_count_entry_and_keeps_new_entry() -> std::result::Result<(), TestFailure> {
+  fn bucket_updates_existing_key_without_eviction_or_length_growth()
+  -> std::result::Result<(), ComparisonFailure<BucketUpdate, BucketUpdate>> {
     let mut bucket = Bucket::<usize>::default();
+    let evictions = [evicted_entry(bucket.add(7, 2)), evicted_entry(bucket.add(7, 3))];
 
-    for (key, count) in [(10, 5), (20, 3), (30, 4), (40, 6)] {
-      ensure(
-        bucket.add(key, count).is_none(),
-        "filling bucket below associativity should not evict",
-      )?;
-    }
-
-    let evicted = bucket.add(50, 7);
-    match evicted {
-      Some(entry) => {
-        ensure_eq(&entry.item, &20, "bucket should evict the lowest-count entry")?;
-        ensure_eq(&entry.count, &3, "evicted entry should preserve its accumulated count")?;
-      }
-      None => {
-        return ensure(false, "full bucket insertion should evict one entry");
-      }
-    }
-
-    let entries = bucket_entries(&bucket);
-    ensure_eq(&bucket.length, &BUCKETS_ASSOCIATIVITY, "full bucket should remain full")?;
-    ensure(
-      entries.iter().any(|(key, count)| (*key, *count) == (50, 7)),
-      "full bucket should retain the newly inserted entry",
-    )?;
-    ensure(
-      !entries.iter().any(|(key, _count)| *key == 20),
-      "evicted key should not remain in the bucket",
+    ensure_eq(
+      (evictions, bucket.length, bucket_entries(&bucket)),
+      ([None, None], 1, vec![(7, 5)]),
+      "inserting and then updating one key should evict nothing, keep the bucket length at one, and accumulate the counts in place",
     )
+    .map(drop)
   }
 
   #[test]
-  fn bucket_iterator_yields_only_live_entries() -> std::result::Result<(), TestFailure> {
+  fn bucket_eviction_spills_lowest_count_entry_and_keeps_new_entry() -> std::result::Result<(), ComparisonFailure<BucketSpill, BucketSpill>>
+  {
     let mut bucket = Bucket::<usize>::default();
+    let fill_evictions = [(10, 5), (20, 3), (30, 4), (40, 6)].map(|(key, count)| evicted_entry(bucket.add(key, count)));
+    let spilled = evicted_entry(bucket.add(50, 7));
+    let mut entries = bucket_entries(&bucket);
+    entries.sort_unstable();
 
-    ensure(
-      bucket_entries(&bucket).is_empty(),
-      "empty bucket iterator should not expose default backing slots",
-    )?;
-    ensure(bucket.add(11, 1).is_none(), "single bucket insertion should not evict an entry")?;
-
-    ensure(
-      bucket_entries(&bucket) == vec![(11, 1)],
-      "bucket iterator should expose only inserted entries",
+    ensure_eq(
+      (fill_evictions, spilled, bucket.length, entries),
+      ([None; 4], Some((20, 3)), BUCKETS_ASSOCIATIVITY, vec![
+        (10, 5),
+        (30, 4),
+        (40, 6),
+        (50, 7),
+      ]),
+      "filling a bucket should evict nothing, and inserting into the full bucket should evict the lowest-count entry with its accumulated \
+       count, stay full, and keep the new entry beside the remaining ones",
     )
+    .map(drop)
   }
 
   #[test]
-  fn temp_fd_array_iterates_buffered_entries_without_flush() -> std::result::Result<(), TestFailure> {
+  fn bucket_iterator_yields_only_live_entries() -> std::result::Result<(), ComparisonFailure<BucketIteration, BucketIteration>> {
+    let mut bucket = Bucket::<usize>::default();
+    let empty_entries = bucket_entries(&bucket);
+    let evicted = evicted_entry(bucket.add(11, 1));
+
+    ensure_eq(
+      (empty_entries, evicted, bucket_entries(&bucket)),
+      (Vec::new(), None, vec![(11, 1)]),
+      "bucket iterator should expose no default backing slot while empty, and only the inserted entry after one insertion that evicts \
+       nothing",
+    )
+    .map(drop)
+  }
+
+  #[test]
+  fn temp_fd_array_iterates_buffered_entries_without_flush() -> std::result::Result<(), TestError> {
     let mut entries = ensure_ok(TempFdArray::<usize>::new(), "temp fd array should be created")?;
 
     ensure_ok(entries.push(7), "first buffered entry should be pushed")?;
@@ -422,15 +444,17 @@ mod tests {
     let collected = ensure_ok(entries.try_iter(), "buffered entries should iterate")?
       .copied()
       .collect::<Vec<_>>();
-    ensure(
-      collected == vec![7, 11],
+    ensure_eq(
+      collected,
+      vec![7, 11],
       "unflushed temp fd array should expose buffered entries in insertion order",
     )
+    .map(drop)
+    .map_err(TestError::from)
   }
 
   #[test]
-  fn temp_fd_array_iterates_current_buffer_and_flushed_entries() -> std::result::Result<(), TestFailure> {
-    ensure(BUFFER_LENGTH > 0, "collector buffer length should be nonzero")?;
+  fn temp_fd_array_iterates_current_buffer_and_flushed_entries() -> std::result::Result<(), TestError> {
     let total_entries = BUFFER_LENGTH.saturating_add(2);
     let mut entries = ensure_ok(TempFdArray::<usize>::new(), "temp fd array should be created")?;
 
@@ -441,31 +465,27 @@ mod tests {
     let collected = ensure_ok(entries.try_iter(), "spilled entries should iterate")?
       .copied()
       .collect::<Vec<_>>();
+    let leading = (collected.first().copied(), collected.get(1).copied());
+    let mut ascending = collected;
+    ascending.sort_unstable();
+
     ensure_eq(
-      &collected.len(),
-      &total_entries,
-      "temp fd array iterator should include buffered and flushed entries",
-    )?;
-    ensure(
-      collected.first().copied() == Some(BUFFER_LENGTH),
-      "iterator should expose the current in-memory buffer before flushed storage",
-    )?;
-    ensure(
-      collected.get(1).copied() == Some(BUFFER_LENGTH.saturating_add(1)),
-      "iterator should include all current buffered entries",
-    )?;
-    ensure(
-      collected.contains(&0),
-      "iterator should include entries previously flushed to the backing file",
-    )?;
-    ensure(
-      collected.contains(&BUFFER_LENGTH.saturating_sub(1)),
-      "iterator should include the last entry from the flushed buffer",
+      (BUFFER_LENGTH > 0, leading.0, leading.1, ascending),
+      (
+        true,
+        Some(BUFFER_LENGTH),
+        Some(BUFFER_LENGTH.saturating_add(1)),
+        (0..total_entries).collect::<Vec<_>>(),
+      ),
+      "with a nonzero buffer, the iterator should expose the two entries of the current in-memory buffer first and then every entry \
+       flushed to the backing file, each exactly once",
     )
+    .map(drop)
+    .map_err(TestError::from)
   }
 
   #[test]
-  fn stack_hash_counter() -> std::result::Result<(), TestFailure> {
+  fn stack_hash_counter() -> std::result::Result<(), ComparisonFailure<BTreeMap<usize, isize>, BTreeMap<usize, isize>>> {
     let mut stack_hash_counter = HashCounter::<usize>::default();
     stack_hash_counter.add(0, 1);
     stack_hash_counter.add(1, 1);
@@ -477,20 +497,15 @@ mod tests {
     }
 
     ensure_eq(
-      &real_map.get(&0).copied().unwrap_or_default(),
-      &1,
-      "first key should have one sample",
-    )?;
-    ensure_eq(
-      &real_map.get(&1).copied().unwrap_or_default(),
-      &2,
-      "second key should merge two samples",
-    )?;
-    ensure_eq(&real_map.len(), &2, "hash counter should contain only inserted keys")
+      real_map,
+      BTreeMap::from([(0, 1), (1, 2)]),
+      "hash counter should hold one sample for the first key, merge two samples for the second, and contain only the inserted keys",
+    )
+    .map(drop)
   }
 
   #[test]
-  fn evict_test() -> std::result::Result<(), TestFailure> {
+  fn evict_test() -> std::result::Result<(), CountMismatch> {
     let mut stack_hash_counter = HashCounter::<usize>::default();
     let mut real_map = BTreeMap::new();
 
@@ -504,11 +519,11 @@ mod tests {
       test_utils::add_map(&mut real_map, entry);
     }
 
-    ensure_reconstructed_counts(&real_map, (1 << 10) * 4, |sample_index| sample_index)
+    ensure_reconstructed_counts(&real_map, (1 << 10) * 4, |sample_index| sample_index).map(drop)
   }
 
   #[test]
-  fn collector_test() -> std::result::Result<(), TestFailure> {
+  fn collector_test() -> std::result::Result<(), TestError> {
     let mut collector = ensure_ok(Collector::new(), "collector should be created")?;
     let mut real_map = BTreeMap::new();
 
@@ -523,6 +538,8 @@ mod tests {
     }
 
     ensure_reconstructed_counts(&real_map, SAMPLE_GROUPS, |sample_index| sample_index)
+      .map(drop)
+      .map_err(TestError::from)
   }
 
   #[derive(Debug, Hash, Eq, PartialEq, PartialOrd, Ord, Default, Clone, Copy)]
@@ -535,7 +552,7 @@ mod tests {
 
   // collector_align_test uses a bigger item to test the alignment of the collector
   #[test]
-  fn collector_align_test() -> std::result::Result<(), TestFailure> {
+  fn collector_align_test() -> std::result::Result<(), TestError> {
     let mut collector = ensure_ok(Collector::new(), "collector should be created")?;
     let mut real_map = BTreeMap::new();
 
@@ -550,6 +567,8 @@ mod tests {
     }
 
     ensure_reconstructed_counts(&real_map, SAMPLE_GROUPS, align_test)
+      .map(drop)
+      .map_err(TestError::from)
   }
 
   fn align_test(sample_index: usize) -> AlignTest {

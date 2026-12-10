@@ -1,10 +1,11 @@
 ## Add the parser dependency
 
-The empty registry already depends on `template-core` and `template-stask`. Add `bpaf` only when the repository gains its first typed extension parser:
+Add `bpaf` and `thiserror` to the `stask` dependencies for the parser and its typed registration errors:
 
 ```toml
 [dependencies]
 bpaf.workspace = true
+thiserror.workspace = true
 template-core.workspace = true
 template-stask.workspace = true
 ```
